@@ -7,8 +7,15 @@ API/DB/파일 I/O 없이 레코드만 다룹니다. `scripts/eval/rag_eval.py --
 
 레코드 형태:
 {id, category, expected_doc_keys, forbidden_doc_keys,
- retrieved: [{doc_key, similarity, rank, substring_hit}], top_similarity,
- expected_substrings, margin}
+ retrieved: [{doc_key, similarity, rank, substring_hit, substring_hits}], top_similarity,
+ expected_substrings, margin, split, origin, seed_id, substring_format}
+- substring_hits / substring_format / split / origin / seed_id 는 R7 A1에서 추가된 선택 필드입니다.
+  substring_hits는 청크에 포함된 정답 문구의 인덱스 목록(공백 정규화 후 비교)이고, substring_hit은
+  그 목록이 비어 있지 않은지(bool)입니다. substring_format=2는 레코드가 substring_hits를 기록하는 형식임을 뜻합니다.
+- 청크 recall@k / 청크 MRR / 청크 hit@1 은 expected_substrings가 있고 새 형식인 레코드만 채점합니다.
+  새 형식은 retrieved 항목 중 하나라도 substring_hits 키를 가지거나 레코드에 substring_format=2가 있는 경우입니다.
+  옛 형식(2~4회차 캐시)은 None이며 집계에서 제외됩니다. 청크 순위는 문서 중복 제거 없이 rank 그대로 씁니다.
+- split / origin 이 있는 레코드가 하나라도 있으면 compute_metrics가 splits / origins 그룹을 추가로 반환합니다.
 - expected_substrings / substring_hit / margin 은 2회차(E3a)에서 추가된 선택 필드이며, 없는 레코드
   (1회차 jsonl)는 청크 적중·마진 집계에서 제외됩니다.
 - --rerank 수집 레코드는 reranked(상위 top_k건, retrieved와 같은 dict 구조)·rerank_stage·
@@ -17,6 +24,8 @@ API/DB/파일 I/O 없이 레코드만 다룹니다. `scripts/eval/rag_eval.py --
 - rank는 1부터 시작하며, 같은 doc_key의 여러 청크가 있으면 가장 높은 순위만 의미를 가집니다.
 - expected_doc_keys가 비어 있는 케이스(acl 거절, out_of_corpus)는 recall/MRR/hit@1 집계에서 제외됩니다.
 """
+
+import re
 
 OUT_OF_CORPUS = "out_of_corpus"
 # ACL leak 집계 대상. distractor의 forbidden은 접근 가능한 문서라 노출돼도 leak이 아니며
@@ -73,6 +82,56 @@ def chunk_hit_at_k(record: dict, k: int) -> float | None:
     return 1.0 if any(item.get("substring_hit") for item in top) else 0.0
 
 
+def _normalize_ws(text: str) -> str:
+    """연속된 공백을 공백 하나로 줄이고 앞뒤를 자릅니다(rag_docset.normalize_ws와 같은 동작).
+
+    rag_docset은 sqlalchemy/app을 import하므로 이 순수 모듈에서는 따로 정의합니다.
+    """
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def substring_hits_for_chunk(content: str, expected_substrings: list[str]) -> list[int]:
+    """청크 content에 포함된 정답 문구의 인덱스 목록(공백 정규화 후 부분 문자열 비교)."""
+    text = _normalize_ws(content)
+    return [i for i, sub in enumerate(expected_substrings) if _normalize_ws(sub) in text]
+
+
+def _is_new_format(record: dict) -> bool:
+    if record.get("substring_format") == 2:
+        return True
+    return any("substring_hits" in item for item in record.get("retrieved", []))
+
+
+def _chunk_scorable(record: dict) -> bool:
+    return bool(record.get("expected_substrings")) and _is_new_format(record)
+
+
+def chunk_recall_at_k(record: dict, k: int) -> float | None:
+    """상위 k개 청크가 포함한 정답 문구 인덱스의 합집합 크기 / 정답 문구 수. 채점 불가면 None."""
+    if not _chunk_scorable(record):
+        return None
+    found: set[int] = set()
+    for item in record.get("retrieved", []):
+        if item["rank"] <= k:
+            found.update(item.get("substring_hits", []))
+    return len(found) / len(record["expected_substrings"])
+
+
+def chunk_mrr(record: dict) -> float | None:
+    """정답 문구를 포함한 청크 중 최고 순위의 1/rank. 없으면 0.0, 채점 불가면 None."""
+    if not _chunk_scorable(record):
+        return None
+    ranks = [item["rank"] for item in record.get("retrieved", []) if item.get("substring_hits")]
+    return 1.0 / min(ranks) if ranks else 0.0
+
+
+def chunk_hit_at_1(record: dict) -> bool | None:
+    """1위 청크가 정답 문구를 포함하면 True. 채점 불가면 None."""
+    if not _chunk_scorable(record):
+        return None
+    return any(item["rank"] == 1 and item.get("substring_hits") for item in record.get("retrieved", []))
+
+
 def margin(record: dict) -> float | None:
     """1위와 2위 청크의 유사도 차이. 결과가 2건 미만이면 None."""
     ordered = sorted(record.get("retrieved", []), key=lambda r: r["rank"])
@@ -117,6 +176,9 @@ def _aggregate(records: list[dict], k: int) -> dict:
     hits = [v for r in records if (v := hit_at_1(r)) is not None]
     chunk_hits = [v for r in records if (v := chunk_hit_at_k(r, k)) is not None]
     margins = [v for r in records if (v := margin(r)) is not None]
+    c_recalls = [v for r in records if (v := chunk_recall_at_k(r, k)) is not None]
+    c_mrrs = [v for r in records if (v := chunk_mrr(r)) is not None]
+    c_hit1 = [v for r in records if (v := chunk_hit_at_1(r)) is not None]
     return {
         "n": len(records),
         "n_scored": len(recalls),
@@ -129,6 +191,10 @@ def _aggregate(records: list[dict], k: int) -> dict:
         "margin_min": _min(margins),
         "leak_count": sum(1 for r in records if acl_leak(r)),
         "forbidden_exposed_count": sum(1 for r in records if forbidden_exposed(r)),
+        "n_chunk_recall_scored": len(c_recalls),
+        "chunk_recall_at_k": _mean(c_recalls),
+        "chunk_mrr": _mean(c_mrrs),
+        "chunk_hit_at_1": _mean([1.0 if h else 0.0 for h in c_hit1]),
     }
 
 
@@ -158,6 +224,8 @@ def compute_metrics(records: list[dict], k: int = 5, source: str = "retrieved") 
     out_of_corpus 카테고리에는 top_similarity의 mean/max를, distractor 카테고리에는 정답이 1위인
     케이스의 마진 평균(distractor_margin_mean)과 정답 1위·forbidden 2위 케이스의 마진
     (forbidden_second_count / forbidden_second_margin_mean)을 추가합니다.
+    청크 recall/MRR/hit@1은 substring_hits를 기록한 새 형식 레코드만 채점하고, split/origin 값이 있으면
+    splits/origins 그룹을 추가합니다.
     청크 적중(chunk_hit_at_k)은 expected_substrings가 있는 레코드만, 마진은 결과 2건 이상인 레코드만 채점합니다.
     source는 집계할 검색 결과 키("retrieved" 또는 "reranked")이며, 레코드에 그 키가 없으면 "retrieved"를 씁니다.
     """
@@ -182,7 +250,15 @@ def compute_metrics(records: list[dict], k: int = 5, source: str = "retrieved") 
             agg["forbidden_second_margin_mean"] = _mean(second)
         categories[name] = agg
 
-    return {"k": k, "overall": _aggregate(records, k), "categories": categories}
+    result = {"k": k, "overall": _aggregate(records, k), "categories": categories}
+    for key, field_name in (("splits", "split"), ("origins", "origin")):
+        groups: dict[str, list[dict]] = {}
+        for record in records:
+            if record.get(field_name) is not None:
+                groups.setdefault(record[field_name], []).append(record)
+        if groups:
+            result[key] = {name: _aggregate(items, k) for name, items in groups.items()}
+    return result
 
 
 def _fmt(value: float | None, pct: bool = True) -> str:
@@ -241,7 +317,33 @@ def render_markdown(metrics: dict) -> str:
             f"out_of_corpus top similarity: mean={_fmt(ooc['top_similarity_mean'], pct=False)}, "
             f"max={_fmt(ooc['top_similarity_max'], pct=False)}",
         ]
+    if metrics["overall"]["chunk_recall_at_k"] is not None:
+        lines += ["", *_render_chunk_table(metrics)]
     return "\n".join(lines)
+
+
+def _render_chunk_table(metrics: dict) -> list[str]:
+    """청크 recall@k / MRR / hit@1 표(새 형식 레코드가 있을 때만 사용)."""
+    k = metrics["k"]
+    lines = [
+        f"| 구분 | 채점 n | 청크 recall@{k} | 청크 MRR | 청크 hit@1 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+
+    def row(name: str, agg: dict) -> str:
+        return (
+            f"| {name} | {agg['n_chunk_recall_scored']} | {_fmt(agg['chunk_recall_at_k'])} "
+            f"| {_fmt(agg['chunk_mrr'], pct=False)} | {_fmt(agg['chunk_hit_at_1'])} |"
+        )
+
+    lines.append(row("overall", metrics["overall"]))
+    for name, agg in sorted(metrics["categories"].items()):
+        if agg["n_chunk_recall_scored"]:
+            lines.append(row(name, agg))
+    for prefix, key in (("split", "splits"), ("origin", "origins")):
+        for name, agg in sorted(metrics.get(key, {}).items()):
+            lines.append(row(f"{prefix}:{name}", agg))
+    return lines
 
 
 def has_reranked(records: list[dict]) -> bool:
@@ -275,4 +377,23 @@ def render_diff_markdown(baseline: dict, reranked: dict) -> str:
     for name in sorted(reranked["categories"]):
         if name in baseline["categories"]:
             lines.append(row(name, baseline["categories"][name], reranked["categories"][name]))
+    if baseline["overall"]["chunk_recall_at_k"] is not None and reranked["overall"]["chunk_recall_at_k"] is not None:
+        lines += [
+            "",
+            f"| 구분 | 청크 recall@{k} 차이 | 청크 MRR 차이 | 청크 hit@1 차이 |",
+            "| --- | --- | --- | --- |",
+        ]
+
+        def chunk_row(name: str, base: dict, rer: dict) -> str:
+            return (
+                f"| {name} | {delta(base['chunk_recall_at_k'], rer['chunk_recall_at_k'], True)} "
+                f"| {delta(base['chunk_mrr'], rer['chunk_mrr'], False)} "
+                f"| {delta(base['chunk_hit_at_1'], rer['chunk_hit_at_1'], True)} |"
+            )
+
+        lines.append(chunk_row("overall", baseline["overall"], reranked["overall"]))
+        for name in sorted(reranked["categories"]):
+            base_cat = baseline["categories"].get(name)
+            if base_cat and base_cat["n_chunk_recall_scored"] and reranked["categories"][name]["n_chunk_recall_scored"]:
+                lines.append(chunk_row(name, base_cat, reranked["categories"][name]))
     return "\n".join(lines)
