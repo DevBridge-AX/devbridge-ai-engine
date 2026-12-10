@@ -2,12 +2,16 @@
 RAG 품질 검증 문서 셋(X2) 로더/시딩 모듈.
 
 - 문서 셋: scripts/eval/datasets/rag_docset/ (manifest.json + 40개 가상 마크다운 문서)
+- 구조·Git 문서 셋(A2): scripts/eval/datasets/rag_docset_struct/ (manifest.json + commits.json), 케이스는 rag_cases_struct.jsonl
+  manifest 항목에 source_kind("document"/"git_commit"), ingest_doc_type, commit_hash를 선택적으로 둘 수 있습니다.
+  문서 경로는 manifest가 있는 디렉터리 기준이고, git_commit 항목은 manifest 옆 commits.json(CommitData 목록)에서 찾습니다.
 - 질의 케이스: scripts/eval/datasets/rag_cases.jsonl
-- load_manifest / load_cases / doc_allowed / access_filter_for / normalize_ws / source_texts / validate_substrings 는 순수 함수(API 호출 없음)이며
-  tests/test_rag_docset.py가 오프라인으로 검증합니다.
+- load_manifest / load_cases / load_commits / doc_allowed / access_filter_for / normalize_ws / source_texts / validate_substrings /
+  preserve_report / dataset_sha256 는 순수 함수(API 호출 없음)이며 tests가 오프라인으로 검증합니다.
 - seed_docset_async 는 실제 임베딩 API를 호출하므로 RUN_LIVE_LLM=1 게이트 뒤에서만 호출하세요.
 """
 
+import hashlib
 import json
 import re
 import uuid
@@ -17,12 +21,18 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.rag.chunker import chunk_document
 from app.core.rag.retriever import AccessFilter
+from app.schemas.ingestion import CommitData
 
 _DATASET_DIR = Path(__file__).resolve().parent / "datasets"
 DOCSET_DIR = _DATASET_DIR / "rag_docset"
 DEFAULT_MANIFEST = DOCSET_DIR / "manifest.json"
 DEFAULT_CASES = _DATASET_DIR / "rag_cases.jsonl"
+DOCSET_STRUCT_DIR = _DATASET_DIR / "rag_docset_struct"
+STRUCT_MANIFEST = DOCSET_STRUCT_DIR / "manifest.json"
+STRUCT_CASES = _DATASET_DIR / "rag_cases_struct.jsonl"
+COMMITS_FILENAME = "commits.json"
 
 VALID_CATEGORIES = (
     "single_doc",
@@ -42,6 +52,7 @@ VALID_SPLITS = ("tune", "holdout")
 # 정답 문구 최대 길이(공백 정규화 전 기준)
 MAX_SUBSTRING_CHARS = 300
 VALID_SENSITIVITY = ("normal", "restricted")
+VALID_SOURCE_KINDS = ("document", "git_commit")
 
 
 @dataclass(frozen=True)
@@ -54,10 +65,18 @@ class DocEntry:
     sensitivity_level: str
     topic: str
     note: str
+    # 아래 필드는 모두 선택이며 기존 manifest는 수정 없이 로드됩니다.
+    source_kind: str = "document"
+    # 문서 인덱싱 시 파이프라인에 넘길 doc_type(없으면 "md").
+    ingest_doc_type: str | None = None
+    # git_commit 항목이 commits.json에서 가리키는 커밋.
+    commit_hash: str | None = None
+    # file 경로의 기준 디렉터리(load_manifest가 manifest가 있는 디렉터리로 채움).
+    base_dir: Path = DOCSET_DIR
 
     @property
     def path(self) -> Path:
-        return DOCSET_DIR / self.file
+        return Path(self.base_dir) / self.file
 
 
 @dataclass(frozen=True)
@@ -89,27 +108,78 @@ def normalize_ws(text: str) -> str:
 
 
 def load_manifest(path: Path = DEFAULT_MANIFEST) -> list[DocEntry]:
-    """manifest.json을 읽어 DocEntry 목록으로 반환합니다. 필드 누락/값 오류는 ValueError."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    """manifest.json을 읽어 DocEntry 목록으로 반환합니다. 필드 누락/값 오류/doc_key 중복은 ValueError.
+
+    문서 파일 경로는 manifest가 있는 디렉터리 기준으로 해석합니다(base_dir).
+    git_commit 항목은 file이 없어도 되지만 commit_hash가 필요합니다.
+    """
+    path = Path(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
     entries = []
+    seen: set[str] = set()
     for i, item in enumerate(raw):
+        source_kind = item.get("source_kind", "document")
+        if source_kind not in VALID_SOURCE_KINDS:
+            raise ValueError(f"{path}[{i}]: 알 수 없는 source_kind {source_kind!r}")
         try:
             entry = DocEntry(
                 doc_key=item["doc_key"],
-                file=item["file"],
+                file=item["file"] if source_kind == "document" else item.get("file", ""),
                 title=item["title"],
                 document_type=item["document_type"],
                 task_id=item["task_id"],
                 sensitivity_level=item["sensitivity_level"],
                 topic=item["topic"],
                 note=item.get("note", ""),
+                source_kind=source_kind,
+                ingest_doc_type=item.get("ingest_doc_type"),
+                commit_hash=item.get("commit_hash"),
+                base_dir=path.parent,
             )
         except KeyError as exc:
             raise ValueError(f"{path}[{i}]: 필수 필드 {exc}가 없습니다.") from exc
         if entry.sensitivity_level not in VALID_SENSITIVITY:
             raise ValueError(f"{path}[{i}]: 알 수 없는 sensitivity_level {entry.sensitivity_level!r}")
+        if entry.source_kind == "git_commit" and not entry.commit_hash:
+            raise ValueError(f"{path}[{i}]: git_commit 항목은 commit_hash가 필요합니다.")
+        if entry.doc_key in seen:
+            raise ValueError(f"{path}[{i}]: 중복된 doc_key {entry.doc_key!r}")
+        seen.add(entry.doc_key)
         entries.append(entry)
     return entries
+
+
+def _load_commits_from_dir(base_dir: Path) -> dict[str, CommitData]:
+    commits_path = Path(base_dir) / COMMITS_FILENAME
+    if not commits_path.exists():
+        return {}
+    raw = json.loads(commits_path.read_text(encoding="utf-8"))
+    return {c.commit_hash: c for c in (CommitData(**item) for item in raw)}
+
+
+def load_commits(manifest_path: Path = DEFAULT_MANIFEST) -> dict[str, CommitData]:
+    """manifest 옆 commits.json(CommitData dict 배열)을 commit_hash -> CommitData로 반환합니다. 파일이 없으면 빈 dict."""
+    return _load_commits_from_dir(Path(manifest_path).parent)
+
+
+def resolve_commits(entries: list[DocEntry]) -> dict[str, CommitData]:
+    """git_commit 항목의 doc_key -> CommitData. commits.json에 없는 해시는 ValueError.
+
+    같은 manifest의 항목은 base_dir이 같으므로 디렉터리마다 commits.json을 한 번만 읽습니다.
+    """
+    by_dir: dict[Path, dict[str, CommitData]] = {}
+    resolved: dict[str, CommitData] = {}
+    for entry in entries:
+        if entry.source_kind != "git_commit":
+            continue
+        base = Path(entry.base_dir)
+        if base not in by_dir:
+            by_dir[base] = _load_commits_from_dir(base)
+        commit = by_dir[base].get(entry.commit_hash)
+        if commit is None:
+            raise ValueError(f"{entry.doc_key}: commit_hash {entry.commit_hash!r}가 {base / COMMITS_FILENAME}에 없습니다.")
+        resolved[entry.doc_key] = commit
+    return resolved
 
 
 def load_cases(path: Path = DEFAULT_CASES) -> list[RagCase]:
@@ -180,8 +250,21 @@ def _validate_seed_links(cases: list[RagCase], path: Path, line_of: dict[str, in
 
 
 def source_texts(entries: list[DocEntry]) -> dict[str, str]:
-    """DocEntry마다 파일 원문을 읽어 doc_key -> 텍스트로 반환합니다."""
-    return {e.doc_key: e.path.read_text(encoding="utf-8") for e in entries}
+    """실제로 청킹되는 원문을 doc_key -> 텍스트로 반환합니다.
+
+    문서는 파일 원문, git_commit은 git_ingestion._build_commit_text(commit) 결과입니다.
+    """
+    from app.pipelines.git_ingestion import _build_commit_text
+
+    commits = resolve_commits(entries)
+    return {
+        e.doc_key: (
+            _build_commit_text(commits[e.doc_key])
+            if e.source_kind == "git_commit"
+            else e.path.read_text(encoding="utf-8")
+        )
+        for e in entries
+    }
 
 
 def validate_substrings(cases: list[RagCase], source_texts: dict[str, str]) -> list[str]:
@@ -236,30 +319,130 @@ def access_filter_for(case: RagCase) -> AccessFilter:
     )
 
 
+def _doc_type_for(entry: DocEntry, force_doc_type: str | None) -> str:
+    """문서 인덱싱 doc_type. --force-doc-type > manifest의 ingest_doc_type > "md"."""
+    return force_doc_type or entry.ingest_doc_type or "md"
+
+
+def preserve_report(
+    entries: list[DocEntry], cases: list[RagCase], force_doc_type: str | None = None
+) -> dict:
+    """API 없이 청킹만 해서 정답 문구 보존율을 계산합니다.
+
+    문서는 _doc_type_for(), 커밋은 "git_diff"로 chunk_document를 호출합니다. 정답 문구가 "보존"되었다는 것은
+    정답 문서 중 하나의 청크 하나가 공백 정규화 후 그 문구를 통째로 포함한다는 뜻입니다.
+    expected_substrings가 없는 케이스는 집계에서 제외합니다.
+    """
+    texts = source_texts(entries)
+    chunks_by_doc: dict[str, list[str]] = {}
+    chunk_counts_by_kind: dict[str, int] = {}
+    for entry in entries:
+        doc_type = "git_diff" if entry.source_kind == "git_commit" else _doc_type_for(entry, force_doc_type)
+        chunks = [normalize_ws(c.content) for c in chunk_document(texts[entry.doc_key], doc_type)]
+        chunks_by_doc[entry.doc_key] = chunks
+        chunk_counts_by_kind[entry.source_kind] = chunk_counts_by_kind.get(entry.source_kind, 0) + len(chunks)
+
+    case_rows = []
+    for case in cases:
+        if not case.expected_substrings:
+            continue
+        flags = []
+        for sub in case.expected_substrings:
+            needle = normalize_ws(sub)
+            flags.append(
+                any(needle in chunk for key in case.expected_doc_keys for chunk in chunks_by_doc.get(key, []))
+            )
+        case_rows.append(
+            {
+                "id": case.id,
+                "category": case.category,
+                "split": case.split,
+                "preserved": flags,
+                "preserved_all": all(flags),
+            }
+        )
+
+    def rate(rows: list[dict]) -> dict:
+        n_sub = sum(len(r["preserved"]) for r in rows)
+        n_ok = sum(sum(r["preserved"]) for r in rows)
+        n_case_ok = sum(1 for r in rows if r["preserved_all"])
+        return {
+            "n_cases": len(rows),
+            "n_substrings": n_sub,
+            "n_preserved": n_ok,
+            "substring_rate": n_ok / n_sub if n_sub else None,
+            "n_cases_preserved": n_case_ok,
+            "case_rate": n_case_ok / len(rows) if rows else None,
+        }
+
+    categories = {c: rate([r for r in case_rows if r["category"] == c]) for c in sorted({r["category"] for r in case_rows})}
+    split_values = sorted({r["split"] for r in case_rows if r["split"] is not None})
+    return {
+        "doc_type_mode": f"forced:{force_doc_type}" if force_doc_type else "manifest",
+        "cases": case_rows,
+        "overall": rate(case_rows),
+        "categories": categories,
+        "splits": {sp: rate([r for r in case_rows if r["split"] == sp]) for sp in split_values},
+        "chunk_counts": {
+            "by_source_kind": chunk_counts_by_kind,
+            "by_doc": {k: len(v) for k, v in chunks_by_doc.items()},
+        },
+    }
+
+
+def dataset_sha256(manifest_path: Path, cases_path: Path) -> str:
+    """manifest, 케이스, manifest가 가리키는 문서 파일, commits.json(있으면)을 고정 순서로 묶은 sha256."""
+    manifest_path = Path(manifest_path)
+    parts: list[tuple[str, Path]] = [("manifest", manifest_path), ("cases", Path(cases_path))]
+    for entry in sorted(load_manifest(manifest_path), key=lambda e: e.doc_key):
+        if entry.source_kind == "document":
+            parts.append((f"doc:{entry.doc_key}", entry.path))
+    commits_path = manifest_path.parent / COMMITS_FILENAME
+    if commits_path.exists():
+        parts.append(("commits", commits_path))
+    digest = hashlib.sha256()
+    for label, file_path in parts:
+        digest.update(label.encode("utf-8") + b"\0" + file_path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
 async def seed_docset_async(
-    tmp_dir: Path, manifest_path: Path = DEFAULT_MANIFEST
+    tmp_dir: Path, manifest_path: Path = DEFAULT_MANIFEST, force_doc_type: str | None = None
 ) -> tuple[Session, str, dict[str, str]]:
-    """tmp_dir 아래 sqlite DB를 만들고 manifest(기본: DEFAULT_MANIFEST)의 문서를 task/민감도 메타와 함께 인덱싱합니다.
+    """tmp_dir 아래 sqlite DB를 만들고 manifest(기본: DEFAULT_MANIFEST)의 문서·커밋을 task/민감도 메타와 함께 인덱싱합니다.
 
     scripts/eval/seed.py::seed_workspace_async 와 같은 방식이며, 문서마다 task_id /
-    sensitivity_level을 document_ingestion._run에 전달합니다.
+    sensitivity_level을 document_ingestion._run에 전달합니다. doc_type은
+    force_doc_type > entry.ingest_doc_type > "md" 순으로 정합니다.
+    git_commit 항목은 공개 경로 git_ingestion.ingest_git_commits()를 한 번 호출해 인덱싱합니다.
+    그 동안만 SessionLocal을 tmp sqlite 세션 팩토리로, _lookup_author_id를 None 반환 함수로,
+    _is_llm_analysis_enabled를 항상 False로 바꾸고(커밋 분석 LLM 호출 0건, fallback 분석) finally에서 되돌립니다.
+    Spring API/실 DB에는 접근하지 않습니다.
 
     주의: 이 함수는 임베딩 API를 실제로 호출합니다(비용 발생). 반드시 RUN_LIVE_LLM=1 게이트
-    뒤에서만 호출하고, 테스트에서는 호출하지 마세요.
+    뒤에서만 호출하고, 테스트에서는 임베딩을 모킹하세요.
 
     Returns:
-        (db, workspace_id, doc_key -> knowledge_document_id). db는 호출자가 close()합니다.
+        (db, workspace_id, doc_key -> 소스 id). 문서는 knowledge_document_id, 커밋은 GIT_COMMITS.id(모두 UUID 문자열).
+        db는 호출자가 close()합니다.
     """
-    from app.db.models import Base, KnowledgeDocument
+    from app.db.models import Base, ChunkSourceType, DocumentChunk, GitCommit, KnowledgeDocument
+    from app.pipelines import git_ingestion
     from app.pipelines.document_ingestion import _run
 
     workspace_id = f"live-{uuid.uuid4().hex[:8]}"
     engine = create_engine(f"sqlite:///{tmp_dir}/live.db")
     Base.metadata.create_all(engine)
-    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    session_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = session_factory()
+
+    entries = load_manifest(manifest_path)
+    commits = resolve_commits(entries)
 
     doc_ids: dict[str, str] = {}
-    for entry in load_manifest(manifest_path):
+    for entry in entries:
+        if entry.source_kind != "document":
+            continue
         doc_id = str(uuid.uuid4())
         db.add(
             KnowledgeDocument(
@@ -278,10 +461,44 @@ async def seed_docset_async(
             workspace_id,
             doc_id,
             str(entry.path),
-            "md",
+            _doc_type_for(entry, force_doc_type),
             task_id=entry.task_id,
             sensitivity_level=entry.sensitivity_level,
         )
         doc_ids[entry.doc_key] = doc_id
+
+    if commits:
+        # 문서 인덱싱이 남긴 열린 트랜잭션을 닫아야 sqlite가 Git 인덱싱 세션의 쓰기를 막지 않습니다.
+        db.commit()
+
+        async def _no_author(email, settings):
+            return None
+
+        originals = {
+            name: getattr(git_ingestion, name)
+            for name in ("SessionLocal", "_lookup_author_id", "_is_llm_analysis_enabled")
+        }
+        git_ingestion.SessionLocal = session_factory
+        git_ingestion._lookup_author_id = _no_author
+        git_ingestion._is_llm_analysis_enabled = lambda settings: False
+        try:
+            await git_ingestion.ingest_git_commits(workspace_id, "seed-docset-git", list(commits.values()))
+        finally:
+            for name, value in originals.items():
+                setattr(git_ingestion, name, value)
+
+        db.expire_all()
+        for doc_key, commit in commits.items():
+            row = db.query(GitCommit).filter_by(workspace_id=workspace_id, commit_hash=commit.commit_hash).one_or_none()
+            if row is None:
+                raise RuntimeError(f"{doc_key}: 커밋 {commit.commit_hash}가 GIT_COMMITS에 인덱싱되지 않았습니다.")
+            n_chunks = (
+                db.query(DocumentChunk)
+                .filter_by(workspace_id=workspace_id, source_type=ChunkSourceType.GIT_COMMIT, source_id=row.id)
+                .count()
+            )
+            if n_chunks == 0:
+                raise RuntimeError(f"{doc_key}: 커밋 {commit.commit_hash}의 청크가 0건입니다.")
+            doc_ids[doc_key] = row.id
 
     return db, workspace_id, doc_ids
