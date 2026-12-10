@@ -18,6 +18,9 @@ from scripts.eval.rag_docset import (
     doc_allowed,
     load_cases,
     load_manifest,
+    normalize_ws,
+    source_texts,
+    validate_substrings,
 )
 
 EXPECTED_COUNTS = {
@@ -122,16 +125,12 @@ def test_cross_doc_has_two_expected(cases):
             assert len(case.expected_doc_keys) == 2
 
 
-def test_expected_substrings_live_only_in_expected_docs(cases, by_key):
-    texts = {k: e.path.read_text(encoding="utf-8") for k, e in by_key.items()}
-    chunk_texts = {k: [c.content for c in chunk_document(t, "md")] for k, t in texts.items()}
+def test_expected_substrings_live_only_in_expected_docs(cases, manifest, by_key):
     with_subs = [c for c in cases if c.expected_substrings]
     assert len(with_subs) == 8
     for case in with_subs:
         assert all(key in LONG_DOC_MIN_CHARS for key in case.expected_doc_keys), case.id
-        for sub in case.expected_substrings:
-            owners = [k for k, chunks in chunk_texts.items() if any(sub in c for c in chunks)]
-            assert owners and set(owners) <= set(case.expected_doc_keys), f"{case.id}: {sub!r} -> {owners}"
+    assert validate_substrings(cases, source_texts(manifest)) == []
 
 
 def test_load_cases_defaults_expected_substrings(cases):
@@ -185,3 +184,126 @@ def test_load_cases_rejects_bad_input(tmp_path):
     missing.write_text(json.dumps({"id": "x", "category": "single_doc", "question": "q"}), encoding="utf-8")
     with pytest.raises(ValueError):
         load_cases(missing)
+
+
+def test_new_case_fields_default_to_none(cases):
+    assert all(c.split is None and c.origin is None and c.seed_id is None for c in cases)
+
+
+def test_new_categories_are_valid(tmp_path):
+    for name in ("long_doc_section", "table_lookup", "code_block", "git_commit", "plain_text"):
+        path = _write(tmp_path, [_case("x", category=name)])
+        assert load_cases(path)[0].category == name
+
+
+def _case(id, **extra):
+    base = {
+        "id": id, "category": "single_doc", "question": "q", "expected_doc_keys": ["d1"],
+        "forbidden_doc_keys": [], "access": {"accessible_task_ids": None, "can_view_restricted": True},
+    }
+    base.update(extra)
+    return base
+
+
+def _write(tmp_path, items, name="c.jsonl"):
+    path = tmp_path / name
+    path.write_text("\n".join(json.dumps(i) for i in items) + "\n", encoding="utf-8")
+    return path
+
+
+def test_load_cases_reads_new_fields(tmp_path):
+    path = _write(
+        tmp_path,
+        [
+            _case("s1", origin="seed", split="tune"),
+            _case("p1", origin="paraphrase", split="tune", seed_id="s1"),
+        ],
+    )
+    s1, p1 = load_cases(path)
+    assert (s1.origin, s1.split, s1.seed_id) == ("seed", "tune", None)
+    assert (p1.origin, p1.split, p1.seed_id) == ("paraphrase", "tune", "s1")
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        [_case("a", origin="other")],
+        [_case("a", split="dev")],
+        [_case("a", origin="seed", seed_id="b")],
+        [_case("a", origin="paraphrase", split="tune")],
+        [_case("a", origin="paraphrase", split="tune", seed_id="missing")],
+        [
+            _case("s", origin="seed", split="tune"),
+            _case("a", origin="paraphrase", split="holdout", seed_id="s"),
+        ],
+        [
+            _case("s", origin="paraphrase", split="tune", seed_id="t"),
+            _case("t", origin="seed", split="tune"),
+            _case("a", origin="paraphrase", split="tune", seed_id="s"),
+        ],
+        [_case("a"), _case("a")],
+    ],
+)
+def test_load_cases_rejects_invalid_new_fields(tmp_path, items):
+    with pytest.raises(ValueError):
+        load_cases(_write(tmp_path, items))
+
+
+def test_paraphrase_before_seed_is_valid(tmp_path):
+    path = _write(
+        tmp_path,
+        [
+            _case("p1", origin="paraphrase", split="holdout", seed_id="s1"),
+            _case("s1", origin="seed", split="holdout"),
+        ],
+    )
+    assert [c.id for c in load_cases(path)] == ["p1", "s1"]
+
+
+def test_normalize_ws():
+    assert normalize_ws("  a \n\t b   c\r\n") == "a b c"
+    assert normalize_ws("") == ""
+
+
+def _sub_case(subs, expected=("d1",)):
+    return load_cases_from([_case("c1", expected_doc_keys=list(expected), expected_substrings=subs)])
+
+
+def load_cases_from(items):
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        return load_cases(_write(Path(tmp), items))
+
+
+def test_validate_substrings_ok_with_whitespace_difference():
+    cases = _sub_case(["alpha beta"])
+    texts = {"d1": "intro alpha\n  beta end", "d2": "unrelated"}
+    assert validate_substrings(cases, texts) == []
+
+
+def test_validate_substrings_too_long_and_empty():
+    long_sub = "a" * 301
+    assert validate_substrings(_sub_case([long_sub]), {"d1": long_sub}) != []
+    assert validate_substrings(_sub_case(["a" * 300]), {"d1": "a" * 300}) == []
+    assert validate_substrings(_sub_case([""]), {"d1": "x"}) != []
+
+
+def test_validate_substrings_not_in_expected_doc():
+    assert validate_substrings(_sub_case(["zzz"]), {"d1": "abc", "d2": "zzz"}) != []
+
+
+def test_validate_substrings_present_in_other_doc():
+    out = validate_substrings(_sub_case(["abc"]), {"d1": "abc", "d2": "x  abc"})
+    assert len(out) == 1 and "d2" in out[0]
+
+
+def test_validate_substrings_missing_doc_key():
+    out = validate_substrings(_sub_case(["abc"]), {"d2": "other"})
+    assert any("d1" in v for v in out)
+
+
+def test_validate_substrings_other_expected_doc_is_allowed():
+    cases = _sub_case(["abc"], expected=("d1", "d2"))
+    assert validate_substrings(cases, {"d1": "abc", "d2": "abc", "d3": "x"}) == []
