@@ -39,6 +39,7 @@ from scripts.eval.rag_eval_metrics import (
     has_reranked,
     render_diff_markdown,
     render_markdown,
+    substring_hits_for_chunk,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -122,16 +123,20 @@ async def _collect_records(
             retrieve_k = max(top_k, get_settings().rerank_candidates) if rerank else top_k
 
             def to_items(case, chunks) -> list[dict]:
-                return [
-                    {
-                        "doc_key": id_to_key.get(str(c.source_id), f"unknown:{c.source_id}"),
-                        "similarity": c.similarity_score,
-                        "rank": rank,
-                        # 청크 원문은 저장하지 않고 정답 문구 포함 여부(bool)만 기록합니다.
-                        "substring_hit": any(s in c.content for s in case.expected_substrings),
-                    }
-                    for rank, c in enumerate(chunks, start=1)
-                ]
+                items = []
+                for rank, c in enumerate(chunks, start=1):
+                    # 청크 원문은 저장하지 않고 포함된 정답 문구의 인덱스만 기록합니다(공백 정규화 후 비교).
+                    hits = substring_hits_for_chunk(c.content, case.expected_substrings)
+                    items.append(
+                        {
+                            "doc_key": id_to_key.get(str(c.source_id), f"unknown:{c.source_id}"),
+                            "similarity": c.similarity_score,
+                            "rank": rank,
+                            "substring_hit": bool(hits),
+                            "substring_hits": hits,
+                        }
+                    )
+                return items
 
             for case in cases:
                 chunks = await retriever.retrieve(
@@ -160,6 +165,11 @@ async def _collect_records(
                         "expected_doc_keys": case.expected_doc_keys,
                         "forbidden_doc_keys": case.forbidden_doc_keys,
                         "expected_substrings": case.expected_substrings,
+                        "split": case.split,
+                        "origin": case.origin,
+                        "seed_id": case.seed_id,
+                        # 2: retrieved 항목이 substring_hits를 가짐(청크 recall 지표 채점 가능)
+                        "substring_format": 2,
                         "retrieved": retrieved,
                         # 1위와 2위 청크 유사도 차이(결과가 2건 미만이면 None)
                         "margin": (
