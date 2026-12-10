@@ -29,6 +29,10 @@ _REQUIRED_KEYS = {
     "retrieved",
     "top_similarity",
     "margin",
+    "split",
+    "origin",
+    "seed_id",
+    "substring_format",
 }
 _N_CASES = 80
 
@@ -96,6 +100,10 @@ def test_collect_records_structure(records):
         assert all(not r["doc_key"].startswith("unknown:") for r in retrieved)
         assert isinstance(record["top_similarity"], float)
         assert all(isinstance(r["substring_hit"], bool) for r in retrieved)
+        assert all(r["substring_hit"] == bool(r["substring_hits"]) for r in retrieved)
+        assert all(isinstance(i, int) for r in retrieved for i in r["substring_hits"])
+        assert record["substring_format"] == 2
+        assert record["split"] is None and record["origin"] is None and record["seed_id"] is None
         # 시딩 조건 플래그(기본 off)
         assert record["chunk_context"] is False
         assert record["chunk_context_bm25"] is False
@@ -129,6 +137,8 @@ def test_substring_hit_matches_chunk_content(records):
     for record in records:
         subs = cases[record["id"]].expected_substrings
         assert record["expected_substrings"] == subs
+        for r in record["retrieved"]:
+            assert all(0 <= i < len(subs) for i in r["substring_hits"]), record["id"]
         if not subs:
             assert not any(r["substring_hit"] for r in record["retrieved"]), record["id"]
         else:
@@ -161,6 +171,9 @@ def test_cache_roundtrip_and_report(records, tmp_path):
     assert {"n_chunk_scored", "chunk_hit_at_k", "margin_mean", "margin_min"} <= metrics["overall"].keys()
     assert metrics["overall"]["n_chunk_scored"] == 8
     assert metrics["overall"]["margin_min"] is not None
+    assert metrics["overall"]["n_chunk_recall_scored"] == 8
+    assert metrics["overall"]["chunk_recall_at_k"] is not None
+    assert "splits" not in metrics and "origins" not in metrics
     # leak은 ACL 카테고리만 집계(distractor의 forbidden 노출은 forbidden_exposed_count로 분리)
     assert metrics["overall"]["leak_count"] == 0
     assert "top_similarity_mean" in metrics["categories"]["out_of_corpus"]
@@ -170,6 +183,7 @@ def test_cache_roundtrip_and_report(records, tmp_path):
     assert "| overall |" in report
     assert "out_of_corpus top similarity" in report
     assert f"청크 hit@{_TOP_K}" in report and "마진 평균/최소" in report
+    assert f"청크 recall@{_TOP_K}" in report
 
 
 def test_main_live_end_to_end(monkeypatch, tmp_path, capsys):
