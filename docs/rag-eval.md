@@ -107,6 +107,89 @@ PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-YYYYmmd
 - 오프라인 검증: `python -m pytest tests/test_rag_docset.py tests/test_rag_eval_metrics.py`
 - 배관 스모크: `tests/test_rag_eval_smoke.py`가 임베딩을 모킹해 `--live` 경로(시딩, retrieve, 캐시, 리포트)를 오프라인으로 검증한다(품질 아님, plumbing only).
 
+## 구조·Git 문서 셋 (R-7.0 A2)
+
+기존 40건은 모두 마크다운이고 문서당 평균 청크가 1.5개이며, 코드 블록과 Git 커밋이 없고 시딩이 `"md"`로 고정되어 있었다.
+그래서 청킹 문제와 운영 경로의 `doc_type` 처리가 측정되지 않았다. 이 셋은 긴 구조 문서, 표, 코드 블록, 일반 텍스트, Git 커밋을 넣어 그 부분을 따로 잰다.
+
+위치: `scripts/eval/datasets/rag_docset_struct/`(`manifest.json`, 문서 16건, `commits.json`)와 `scripts/eval/datasets/rag_cases_struct.jsonl`.
+기존 40/80 셋은 바뀌지 않으며 회귀 기준선으로 그대로 쓴다.
+
+### 구성 (36건)
+
+| 구분 | 건수 | 형식 | 글자 수 | 비고 |
+| --- | --- | --- | --- | --- |
+| 긴 구조 문서 | 6 | .md | 8,123~8,797자 | 8,000자 이상, 섹션(`##`/`###`) 25개 이상, 코드 블록·표 포함 |
+| 중간 구조 문서 | 6 | .md | 2,542~2,673자 | 유사 쌍 2쌍 포함 |
+| 일반 텍스트 | 4 | .txt | 1,582~1,748자 | 대조군(헤더·표·코드 블록 없음) |
+| Git 커밋 | 20 | commits.json | - | 유사 커밋 3쌍 |
+
+manifest에 추가된 필드(모두 선택, 기존 manifest는 그대로 로드된다):
+
+- `source_kind`: `document`(기본) 또는 `git_commit`
+- `ingest_doc_type`: 문서를 인덱싱할 때 파이프라인에 넘기는 `doc_type`(SPEC, DESIGN, REPORT, MEETING_NOTE, ETC). 없으면 `"md"`
+- `commit_hash`: `git_commit` 항목이 `commits.json`에서 가리키는 커밋
+
+정답 문구 검증과 보존율에서 쓰는 "원문"은 문서는 파일 텍스트, Git 커밋은 Git 인덱싱 파이프라인이 만드는 커밋 텍스트(`_build_commit_text`)다.
+
+### 케이스 (60건, 전부 seed)
+
+`rag_cases_struct.jsonl`, id `s001`~`s060`.
+
+| category | tune | holdout | 합계 |
+| --- | --- | --- | --- |
+| long_doc_section | 11 | 5 | 16 |
+| table_lookup | 8 | 4 | 12 |
+| code_block | 7 | 3 | 10 |
+| git_commit | 11 | 5 | 16 |
+| plain_text | 4 | 2 | 6 |
+| 합계 | 41 | 19 | 60 |
+
+작성 규칙(괄호는 해당 건수):
+
+- 긴 문서 섹션: 하위 섹션 본문에만 답이 있다. 같은 구조의 섹션이 여러 대상(센터, 서비스, 택배사 등)에 반복되고 대상 이름은 헤더에만 있는 경우를 과반으로 둔다(13/16). 질문에는 대상 이름이 있고 정답 문구에는 없다.
+- 표 조회: 표의 특정 행 값을 묻는다. 15행 이상 표의 8번째 이후 행을 과반으로 둔다(7/12).
+- 코드 블록: 답이 코드 블록 안에 있다. `#` 주석 줄이 있는 블록 9/10.
+- Git 커밋: 무엇을 왜 바꿨는지, 어느 파일을 고쳤는지 묻는다. 정답 문구가 커밋 텍스트의 800자 이후에 있는 경우 10/16.
+- 유사 쌍: 구조가 같고 값만 다른 문서 쌍과, 같은 파일을 다르게 고친 커밋 쌍에서 낸 질문은 반대쪽을 `forbidden_doc_keys`에 넣는다(10건).
+- 정답 문구는 원문에서 그대로 복사한 20~300자이며 한 섹션·한 행·한 블록 안에 있다. 문서와 질문 초안은 AI가 작성했고 사용자 검수 대상이다.
+
+증강(패러프레이즈)은 다음 단계에서 추가한다. holdout은 두 번(기준선, 최종)만 측정한다.
+
+### 시딩
+
+문서는 manifest의 `ingest_doc_type`을 `doc_type`으로 넘겨 인덱싱한다. 커밋은 tmp sqlite DB에서 Git 인덱싱 파이프라인(`ingest_git_commits`)으로 인덱싱하며, 커밋 LLM 분석은 꺼 두고 Spring 호출은 하지 않는다.
+
+### 실행
+
+```bash
+# live (RUN_LIVE_LLM=1 필수, 임베딩 API 호출)
+RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live \
+  --manifest scripts/eval/datasets/rag_docset_struct/manifest.json \
+  --cases scripts/eval/datasets/rag_cases_struct.jsonl [--out PATH]
+
+# 모든 문서를 "md"로 인덱싱(기존 방식과 비교)
+... --live ... --force-doc-type md
+
+# API 없이 청킹만으로 정답 문구 보존율 확인
+PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report \
+  --manifest scripts/eval/datasets/rag_docset_struct/manifest.json \
+  --cases scripts/eval/datasets/rag_cases_struct.jsonl [--force-doc-type md]
+```
+
+`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `top_k`, `rerank`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
+
+### 오프라인 보존율 (이번 변경 기준)
+
+API를 쓰지 않는 청킹 전용 점검이다(검색 품질 측정이 아님). 정답 문구 61개 기준이다.
+
+| 모드 | 보존 | 문서 청크 | Git 청크 | 보존되지 않은 케이스 |
+| --- | --- | --- | --- | --- |
+| 운영 경로(manifest의 `ingest_doc_type`) | 61/61 (100%) | 61 | 71 | 없음 |
+| `--force-doc-type md` | 60/61 (98.4%) | 87 | 71 | s015 |
+
+정답 문구가 300자 이하라 현재 청커에서도 대부분 한 청크에 들어가며, 이 지표는 이미 상한이라 개선 근거로 쓰지 않는다. 라이브 기준선은 다음 단계에서 측정한다.
+
 ## 채택/판정 기준 제안
 
 - single_doc recall@5 >= 90%
