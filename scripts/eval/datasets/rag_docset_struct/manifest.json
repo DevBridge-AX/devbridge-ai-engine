@@ -79,7 +79,7 @@
     "task_id": null,
     "sensitivity_level": "normal",
     "topic": "상품 검색",
-    "note": "xlong: 검색 엔드포인트 20개가 같은 소제목(요청 파라미터·응답과 제한·오류 코드·캐시와 성능)을 반복, 오류 코드 36행 표 포함",
+    "note": "xlong: 검색 엔드포인트 10개가 같은 소제목 5개(요청 파라미터·응답과 제한·오류 코드·캐시와 성능·운영 한도)를 반복, 오류 코드 36행 표 포함",
     "source_kind": "document",
     "ingest_doc_type": "SPEC"
   },
@@ -91,7 +91,7 @@
     "task_id": null,
     "sensitivity_level": "normal",
     "topic": "상담 배정",
-    "note": "xlong: 상담 큐 15개가 같은 소제목(배정 조건·응답 목표와 이관 등)을 반복, 문의 유형 코드 35행 표 포함",
+    "note": "xlong: 상담 큐 10개가 같은 소제목 5개(배정 조건·상담 그룹과 숙련도·예외 처리·응답 목표와 이관·운영 지표)를 반복, 문의 유형 코드 34행 표 포함",
     "source_kind": "document",
     "ingest_doc_type": "SPEC"
   },
@@ -103,7 +103,7 @@
     "task_id": null,
     "sensitivity_level": "normal",
     "topic": "피처 플래그",
-    "note": "xlong: 플래그 18개가 같은 소제목(담당과 기본값·대상 범위·배포 단계 등)을 반복, 전체 플래그 목록 32행 표 포함",
+    "note": "xlong: 플래그 10개가 같은 소제목 5개(담당과 기본값·대상 범위·배포 단계·측정 지표·중단 조건과 정리)를 반복, 전체 플래그 목록 33행 표 포함",
     "source_kind": "document",
     "ingest_doc_type": "DESIGN"
   },

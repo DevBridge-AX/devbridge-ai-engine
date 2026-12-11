@@ -68,6 +68,24 @@ def texts(entries):
     return source_texts(entries)
 
 
+def _h2_sections(text: str) -> list[tuple[str, int, int, list[str]]]:
+    """코드 펜스 바깥의 H2 섹션마다 (제목, 시작 오프셋, 끝 오프셋, 그 안의 H3 제목 목록)."""
+    sections: list[list] = []
+    in_fence = False
+    offset = 0
+    for raw in text.splitlines(keepends=True):
+        start, offset = offset, offset + len(raw)
+        if raw.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and raw.startswith("## "):
+            if sections:
+                sections[-1][2] = start
+            sections.append([raw[3:].strip(), start, len(text), []])
+        elif not in_fence and raw.startswith("### ") and sections:
+            sections[-1][3].append(raw[4:].strip())
+    return [tuple(s) for s in sections]
+
+
 def _docs(entries, prefix):
     return [e for e in entries if e.source_kind == "document" and e.note.startswith(prefix)]
 
@@ -172,7 +190,11 @@ def test_long_documents(entries, texts):
 
 
 def test_xlong_documents(entries, texts):
-    """긴 문서 보강(A2b): 상위 5개 청크가 문서의 1/3 이하가 되고, 같은 소제목이 섹션마다 반복된다."""
+    """긴 문서 보강(A2b): 상위 5개 청크가 문서의 1/3 이하가 되고, 같은 소제목이 섹션마다 반복된다.
+
+    반복 섹션 하나는 청크 크기(1,500자)보다 길어야 한다. 짧으면 섹션 제목과 본문이 항상 같은 청크에 들어가
+    "대상 이름이 제목에만 있는" 경우를 잴 수 없다.
+    """
     other_topics = {e.topic for e in load_manifest(DEFAULT_MANIFEST)}
     other_topics |= {e.topic for e in entries if not e.note.startswith("xlong")}
     xlong = _docs(entries, "xlong")
@@ -181,10 +203,14 @@ def test_xlong_documents(entries, texts):
         text = texts[e.doc_key]
         info = _analyze(text)
         assert e.topic not in other_topics, e.doc_key
-        assert 18000 <= len(text) <= 24000, (e.doc_key, len(text))
-        assert len(chunk_document(text, e.ingest_doc_type)) >= 14, e.doc_key
+        assert 22000 <= len(text) <= 28000, (e.doc_key, len(text))
+        assert len(chunk_document(text, e.ingest_doc_type)) >= 16, e.doc_key
         assert info["headers"] >= 50, (e.doc_key, info["headers"])
-        assert max(Counter(info["h3_titles"]).values()) >= 12, e.doc_key
+        top_h3, repeats = Counter(info["h3_titles"]).most_common(1)[0]
+        assert repeats >= 10, (e.doc_key, top_h3, repeats)
+        repeated = [(title, end - start) for title, start, end, h3s in _h2_sections(text) if top_h3 in h3s]
+        assert len(repeated) >= 10, (e.doc_key, len(repeated))
+        assert all(size >= 2000 for _, size in repeated), (e.doc_key, [r for r in repeated if r[1] < 2000])
         assert len(info["blocks"]) >= 6, (e.doc_key, len(info["blocks"]))
         assert sum(1 for b in info["blocks"] if any(line.startswith("#") for line in b)) >= 2, e.doc_key
         assert len(info["tables"]) >= 3, (e.doc_key, info["tables"])
@@ -330,6 +356,30 @@ def test_xlong_answer_positions(cases, entries, texts):
         assert any(pos >= len(texts[key]) * 2 / 3 for _, pos in items), key
         ordered = sorted(pos for _, pos in items)
         assert all(b - a >= 1500 for a, b in zip(ordered, ordered[1:])), (key, ordered)
+
+
+def test_xlong_section_answers(cases, entries, texts):
+    """섹션 질문: 정답은 상위 H2 제목에서 1,600자 이상 뒤에 있고, 형제 섹션에 숫자만 다른 같은 문장이 있다.
+
+    1,600자는 청크 크기(1,500자)보다 커서 제목 줄과 정답이 한 청크에 함께 들어갈 수 없는 거리다.
+    질문에는 정답의 숫자가 없어야 한다(상위 제목에 있는 숫자는 제외).
+    """
+    n = 0
+    for c in _xlong_cases(cases, entries):
+        if c.category != "long_doc_section":
+            continue
+        n += 1
+        text = texts[c.expected_doc_keys[0]]
+        sections = _h2_sections(text)
+        for sub, pos in zip(c.expected_substrings, _answer_positions(c, text)):
+            title, start, _, _ = next(s for s in sections if s[1] <= pos < s[2])
+            assert pos - start >= 1600, (c.id, pos - start)
+            assert re.search(r"\d", sub), c.id
+            pattern = re.sub(r"(?:\\?\d)+", r"\\d+", re.escape(sub))
+            assert len(re.findall(pattern, text)) >= 8, (c.id, sub[:40])
+            leaked = set(re.findall(r"\d+", sub)) & set(re.findall(r"\d+", c.question)) - set(re.findall(r"\d+", title))
+            assert not leaked, (c.id, leaked)
+    assert n == 6
 
 
 def test_xlong_table_lookup_rows(cases, entries, texts):
