@@ -1,0 +1,323 @@
+"""
+구조·Git 문서 셋(A2) 데이터 무결성 테스트와 오프라인 스모크.
+
+scripts/eval/datasets/rag_docset_struct/ 와 rag_cases_struct.jsonl 의 구성을 고정합니다.
+임베딩은 결정적 가짜로 대체하며 네트워크/LLM 호출은 없습니다.
+"""
+
+import asyncio
+import hashlib
+import math
+import re
+from collections import Counter
+
+import pytest
+
+from app.config import get_settings
+from app.core.embeddings.embedder import EmbedResult
+from app.db.vector_store import get_vector_store
+from app.pipelines.git_ingestion import _build_commit_text
+from scripts.eval import rag_eval
+from scripts.eval.rag_docset import (
+    DEFAULT_MANIFEST,
+    STRUCT_CASES,
+    STRUCT_MANIFEST,
+    load_cases,
+    load_manifest,
+    normalize_ws,
+    preserve_report,
+    resolve_commits,
+    source_texts,
+    validate_substrings,
+)
+
+_DIM = 128
+_TOP_K = 5
+_INGEST_TYPES = {"SPEC", "DESIGN", "REPORT", "MEETING_NOTE", "ETC"}
+_HASH_RE = re.compile(r"^[0-9a-f]{40}$")
+_EXPECTED_DISTRIBUTION = {
+    "long_doc_section": (11, 5),
+    "table_lookup": (8, 4),
+    "code_block": (7, 3),
+    "git_commit": (11, 5),
+    "plain_text": (4, 2),
+}
+
+
+@pytest.fixture(scope="module")
+def entries():
+    return load_manifest(STRUCT_MANIFEST)
+
+
+@pytest.fixture(scope="module")
+def cases():
+    return load_cases(STRUCT_CASES)
+
+
+@pytest.fixture(scope="module")
+def commits(entries):
+    return resolve_commits(entries)
+
+
+@pytest.fixture(scope="module")
+def texts(entries):
+    return source_texts(entries)
+
+
+def _docs(entries, prefix):
+    return [e for e in entries if e.source_kind == "document" and e.note.startswith(prefix)]
+
+
+def _analyze(text: str) -> dict:
+    """코드 펜스 바깥의 마크다운 구조(헤더, 표)와 코드 블록을 센다."""
+    headers = 0
+    blocks: list[list[str]] = []
+    tables: list[int] = []  # 표마다 데이터 행 수
+    current: list[str] | None = None
+    table_rows: list[str] = []
+
+    def flush_table():
+        nonlocal table_rows
+        # 헤더 + 구분선 + 데이터 1행 이상이어야 표로 센다.
+        if len(table_rows) >= 3:
+            tables.append(len(table_rows) - 2)
+        table_rows = []
+
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            flush_table()
+            if current is None:
+                current = []
+            else:
+                blocks.append(current)
+                current = None
+            continue
+        if current is not None:
+            current.append(line)
+            continue
+        if line.startswith("|"):
+            table_rows.append(line)
+            continue
+        flush_table()
+        if re.match(r"^#{2,3}\s", line):
+            headers += 1
+    flush_table()
+    return {"headers": headers, "blocks": blocks, "tables": tables}
+
+
+# ---------------------------------------------------------------------------
+# manifest
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_composition(entries):
+    kinds = Counter(e.source_kind for e in entries)
+    assert len(entries) == 36
+    assert kinds == {"document": 16, "git_commit": 20}
+    assert len(_docs(entries, "long")) == 6
+    assert len(_docs(entries, "mid")) == 6
+    txt = _docs(entries, "txt")
+    assert len(txt) == 4
+    assert all(e.file.endswith(".txt") for e in txt)
+
+
+def test_manifest_documents_exist_and_types(entries):
+    for e in entries:
+        if e.source_kind != "document":
+            continue
+        assert e.path.is_file(), e.file
+        assert e.ingest_doc_type in _INGEST_TYPES, (e.doc_key, e.ingest_doc_type)
+
+
+def test_doc_keys_do_not_collide_with_default_docset(entries):
+    default_keys = {e.doc_key for e in load_manifest(DEFAULT_MANIFEST)}
+    assert not {e.doc_key for e in entries} & default_keys
+
+
+# ---------------------------------------------------------------------------
+# 문서 요구사항
+# ---------------------------------------------------------------------------
+
+
+def test_long_documents(entries, texts):
+    for e in _docs(entries, "long"):
+        text = texts[e.doc_key]
+        info = _analyze(text)
+        assert 8000 <= len(text) <= 15000, (e.doc_key, len(text))
+        assert info["headers"] >= 25, (e.doc_key, info["headers"])
+        assert len(info["blocks"]) >= 3, (e.doc_key, len(info["blocks"]))
+        assert any(any(line.startswith("#") for line in b) for b in info["blocks"]), e.doc_key
+        assert len(info["tables"]) >= 2, (e.doc_key, info["tables"])
+        assert max(info["tables"]) >= 15, (e.doc_key, info["tables"])
+
+
+def test_mid_documents(entries, texts):
+    for e in _docs(entries, "mid"):
+        text = texts[e.doc_key]
+        info = _analyze(text)
+        assert 2500 <= len(text) <= 5000, (e.doc_key, len(text))
+        assert len(info["blocks"]) >= 1, e.doc_key
+        assert len(info["tables"]) >= 1, e.doc_key
+
+
+def test_txt_documents(entries, texts):
+    for e in _docs(entries, "txt"):
+        text = texts[e.doc_key]
+        assert 1500 <= len(text) <= 4000, (e.doc_key, len(text))
+        assert "```" not in text, e.doc_key
+        assert not any(line.startswith(("#", "|")) for line in text.splitlines()), e.doc_key
+
+
+# ---------------------------------------------------------------------------
+# 커밋
+# ---------------------------------------------------------------------------
+
+
+def test_commits(entries, commits):
+    hashes = [e.commit_hash for e in entries if e.source_kind == "git_commit"]
+    assert len(hashes) == len(set(hashes)) == 20
+    assert all(_HASH_RE.match(h) for h in hashes)
+    assert len(commits) == 20
+    assert sum(1 for c in commits.values() if 3 <= len(c.changed_files) <= 6) >= 12
+    assert sum(1 for c in commits.values() if len(_build_commit_text(c)) > 800) >= 14
+    assert all(c.author_email.endswith("@example.com") for c in commits.values())
+
+
+# ---------------------------------------------------------------------------
+# 케이스
+# ---------------------------------------------------------------------------
+
+
+def test_cases_ids_and_origin(cases):
+    assert len(cases) == 60
+    assert [c.id for c in cases] == [f"s{i:03d}" for i in range(1, 61)]
+    assert all(c.origin == "seed" and c.seed_id is None for c in cases)
+
+
+def test_cases_distribution(cases):
+    counts = Counter((c.category, c.split) for c in cases)
+    expected = {
+        (cat, split): n
+        for cat, (tune, holdout) in _EXPECTED_DISTRIBUTION.items()
+        for split, n in (("tune", tune), ("holdout", holdout))
+    }
+    assert dict(counts) == expected
+
+
+def test_cases_substrings_and_keys(cases, entries):
+    by_key = {e.doc_key: e for e in entries}
+    for c in cases:
+        assert 1 <= len(c.expected_substrings) <= 2, c.id
+        assert all(20 <= len(s) <= 300 for s in c.expected_substrings), c.id
+        for key in c.expected_doc_keys + c.forbidden_doc_keys:
+            assert key in by_key, (c.id, key)
+        targets = [by_key[k] for k in c.expected_doc_keys]
+        assert targets, c.id
+        for t in targets:
+            if c.category == "git_commit":
+                assert t.source_kind == "git_commit", c.id
+            elif c.category == "plain_text":
+                assert t.source_kind == "document" and t.file.endswith(".txt"), c.id
+            else:
+                assert t.source_kind == "document" and t.file.endswith(".md"), c.id
+
+
+def test_validate_substrings_clean(cases, texts):
+    assert validate_substrings(cases, texts) == []
+
+
+def test_question_does_not_contain_answer(cases):
+    for c in cases:
+        question = normalize_ws(c.question)
+        for sub in c.expected_substrings:
+            assert normalize_ws(sub) not in question, c.id
+
+
+def test_late_commit_substrings_and_forbidden(cases, texts):
+    late = 0
+    for c in cases:
+        if c.category != "git_commit":
+            continue
+        text = normalize_ws(texts[c.expected_doc_keys[0]])
+        for sub in c.expected_substrings:
+            if text.find(normalize_ws(sub)) >= 800:
+                late += 1
+    assert late >= 8
+    assert sum(1 for c in cases if c.forbidden_doc_keys) >= 9
+
+
+# ---------------------------------------------------------------------------
+# preserve_report (오프라인, 수치는 고정하지 않음)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("force, mode", [(None, "manifest"), ("md", "forced:md")])
+def test_preserve_report_on_real_dataset(entries, cases, force, mode):
+    report = preserve_report(entries, cases, force_doc_type=force)
+    assert report["doc_type_mode"] == mode
+    assert len(report["cases"]) == 60
+    assert report["overall"]["n_cases"] == 60
+    assert set(report["chunk_counts"]["by_source_kind"]) == {"document", "git_commit"}
+    groups = [report["overall"], *report["categories"].values(), *report["splits"].values()]
+    for g in groups:
+        assert 0.0 <= g["substring_rate"] <= 1.0
+        assert 0.0 <= g["case_rate"] <= 1.0
+
+
+# ---------------------------------------------------------------------------
+# 오프라인 스모크 (가짜 임베딩)
+# ---------------------------------------------------------------------------
+
+
+def _fake_vector(text: str) -> list[float]:
+    vec = [0.0] * _DIM
+    compact = "".join(text.split())
+    grams = [compact[i : i + 2] for i in range(len(compact) - 1)] or [compact or " "]
+    for gram in grams:
+        vec[int(hashlib.md5(gram.encode("utf-8")).hexdigest(), 16) % _DIM] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
+
+
+async def _fake_embed_texts(texts, **kwargs):
+    return EmbedResult(
+        embeddings=[_fake_vector(t) for t in texts],
+        embedding_model="fake-embedding",
+        embedding_model_version="fake-1",
+        total_tokens=0.0,
+        provider_tokens=len(texts),
+    )
+
+
+@pytest.fixture
+def isolated_env(monkeypatch, tmp_path):
+    """_collect_records가 os.environ을 직접 바꾸므로 setenv로 원복을 보장하고 캐시를 전후로 비웁니다."""
+    monkeypatch.setenv("VECTOR_STORE_PATH", str(tmp_path / "vs-placeholder"))
+    monkeypatch.setenv("METRICS_DIR", str(tmp_path / "metrics-placeholder"))
+    monkeypatch.delenv("RUN_LIVE_LLM", raising=False)
+    get_settings.cache_clear()
+    get_vector_store.cache_clear()
+    yield
+    get_settings.cache_clear()
+    get_vector_store.cache_clear()
+
+
+def test_offline_smoke_on_real_dataset(monkeypatch, isolated_env, entries, cases):
+    monkeypatch.setattr("app.pipelines.document_ingestion.embed_texts", _fake_embed_texts)
+    monkeypatch.setattr("app.pipelines.git_ingestion.embed_texts", _fake_embed_texts)
+    monkeypatch.setattr("app.core.rag.retriever.embed_texts", _fake_embed_texts)
+
+    records = asyncio.run(rag_eval._collect_records(None, _TOP_K, STRUCT_MANIFEST, STRUCT_CASES))
+
+    assert len(records) == 60
+    manifest_keys = {e.doc_key for e in entries}
+    keys = {i["doc_key"] for r in records for i in r["retrieved"]}
+    assert not any(k.startswith("unknown:") for k in keys)
+    assert keys <= manifest_keys
+    assert any(r["category"] == "git_commit" for r in records)
+    assert sum(1 for r in records if r["category"] == "git_commit") == 16
+
+    metrics = rag_eval.compute_metrics(records, k=_TOP_K)
+    assert {"tune", "holdout"} <= metrics["splits"].keys()
+    assert "seed" in metrics["origins"]
+    assert metrics["overall"]["n_chunk_recall_scored"] == 60
