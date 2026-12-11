@@ -9,6 +9,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   retrieve(top_k=max(top_k, rerank_candidates)) 후 reranker.rerank를 호출해 레코드에 retrieved(후보 전체,
   원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다. 케이스당 LLM 호출이 1회 추가됩니다.
 - --from-cache <path>: 저장된 jsonl로 지표를 집계해 markdown 표를 출력합니다(API 호출 없음).
+  레코드는 정답 문서의 그룹(manifest note 접두사)을 doc_group으로 가지며, 있으면 "문서 그룹별" 표를 함께 출력합니다.
   레코드에 reranked가 있으면 기준선(retrieved)·리랭크(reranked) 표와 카테고리별 차이 표를 함께 출력합니다.
   <jsonl 이름>.meta.json이 있으면 표 앞에 실행 조건(doc_type_mode, 청크 수, 임베딩 토큰) 한 줄을 출력합니다.
 - --force-doc-type VALUE: manifest의 ingest_doc_type을 무시하고 모든 문서를 이 doc_type으로 인덱싱/청킹합니다.
@@ -42,6 +43,7 @@ from scripts.eval.rag_docset import (
     DEFAULT_MANIFEST,
     access_filter_for,
     dataset_sha256,
+    doc_group_of,
     load_cases,
     load_manifest,
     preserve_report,
@@ -120,6 +122,13 @@ async def _collect_records(
     cases = load_cases(cases_path)
     if limit is not None:
         cases = cases[:limit]
+    group_of_key = {e.doc_key: doc_group_of(e) for e in load_manifest(manifest_path)}
+
+    def case_doc_group(case) -> str | None:
+        groups = {group_of_key.get(key) for key in case.expected_doc_keys}
+        if not groups or len(groups) != 1:
+            return None
+        return next(iter(groups))
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
@@ -187,6 +196,8 @@ async def _collect_records(
                         "split": case.split,
                         "origin": case.origin,
                         "seed_id": case.seed_id,
+                        # 정답 문서들이 모두 같은 그룹일 때만 그 그룹(manifest note 접두사), 아니면 None
+                        "doc_group": case_doc_group(case),
                         # 2: retrieved 항목이 substring_hits를 가짐(청크 recall 지표 채점 가능)
                         "substring_format": 2,
                         "retrieved": retrieved,

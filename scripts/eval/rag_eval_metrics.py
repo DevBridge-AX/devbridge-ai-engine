@@ -15,7 +15,9 @@ API/DB/파일 I/O 없이 레코드만 다룹니다. `scripts/eval/rag_eval.py --
 - 청크 recall@k / 청크 MRR / 청크 hit@1 은 expected_substrings가 있고 새 형식인 레코드만 채점합니다.
   새 형식은 retrieved 항목 중 하나라도 substring_hits 키를 가지거나 레코드에 substring_format=2가 있는 경우입니다.
   옛 형식(2~4회차 캐시)은 None이며 집계에서 제외됩니다. 청크 순위는 문서 중복 제거 없이 rank 그대로 씁니다.
-- split / origin 이 있는 레코드가 하나라도 있으면 compute_metrics가 splits / origins 그룹을 추가로 반환합니다.
+- split / origin / doc_group 이 있는 레코드가 하나라도 있으면 compute_metrics가 splits / origins / doc_groups
+  그룹을 추가로 반환합니다. doc_group은 정답 문서의 그룹(manifest note 접두사)이며, render_markdown이 청크 표 뒤에
+  "문서 그룹" 표로 출력합니다(없는 옛 캐시는 출력이 바뀌지 않습니다).
 - expected_substrings / substring_hit / margin 은 2회차(E3a)에서 추가된 선택 필드이며, 없는 레코드
   (1회차 jsonl)는 청크 적중·마진 집계에서 제외됩니다.
 - --rerank 수집 레코드는 reranked(상위 top_k건, retrieved와 같은 dict 구조)·rerank_stage·
@@ -225,7 +227,7 @@ def compute_metrics(records: list[dict], k: int = 5, source: str = "retrieved") 
     케이스의 마진 평균(distractor_margin_mean)과 정답 1위·forbidden 2위 케이스의 마진
     (forbidden_second_count / forbidden_second_margin_mean)을 추가합니다.
     청크 recall/MRR/hit@1은 substring_hits를 기록한 새 형식 레코드만 채점하고, split/origin 값이 있으면
-    splits/origins 그룹을 추가합니다.
+    splits/origins/doc_groups 그룹을 추가합니다.
     청크 적중(chunk_hit_at_k)은 expected_substrings가 있는 레코드만, 마진은 결과 2건 이상인 레코드만 채점합니다.
     source는 집계할 검색 결과 키("retrieved" 또는 "reranked")이며, 레코드에 그 키가 없으면 "retrieved"를 씁니다.
     """
@@ -251,7 +253,7 @@ def compute_metrics(records: list[dict], k: int = 5, source: str = "retrieved") 
         categories[name] = agg
 
     result = {"k": k, "overall": _aggregate(records, k), "categories": categories}
-    for key, field_name in (("splits", "split"), ("origins", "origin")):
+    for key, field_name in (("splits", "split"), ("origins", "origin"), ("doc_groups", "doc_group")):
         groups: dict[str, list[dict]] = {}
         for record in records:
             if record.get(field_name) is not None:
@@ -319,6 +321,8 @@ def render_markdown(metrics: dict) -> str:
         ]
     if metrics["overall"]["chunk_recall_at_k"] is not None:
         lines += ["", *_render_chunk_table(metrics)]
+        if metrics.get("doc_groups"):
+            lines += ["", *_render_doc_group_table(metrics)]
     return "\n".join(lines)
 
 
@@ -343,6 +347,28 @@ def _render_chunk_table(metrics: dict) -> list[str]:
     for prefix, key in (("split", "splits"), ("origin", "origins")):
         for name, agg in sorted(metrics.get(key, {}).items()):
             lines.append(row(f"{prefix}:{name}", agg))
+    return lines
+
+
+# 문서 그룹 표시 순서(rag_docset.DOC_GROUPS는 sqlalchemy/app을 import하므로 이 순수 모듈에서 따로 정의).
+_DOC_GROUP_ORDER = ("long", "mid", "xlong", "txt", "git")
+
+
+def _render_doc_group_table(metrics: dict) -> list[str]:
+    """정답 문서 그룹별 청크 recall@k / MRR / hit@1 표."""
+    k = metrics["k"]
+    lines = [
+        f"| 문서 그룹 | n | 채점 n | 청크 recall@{k} | 청크 MRR | 청크 hit@1 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    groups = metrics["doc_groups"]
+    names = [g for g in _DOC_GROUP_ORDER if g in groups] + sorted(g for g in groups if g not in _DOC_GROUP_ORDER)
+    for name in names:
+        agg = groups[name]
+        lines.append(
+            f"| {name} | {agg['n']} | {agg['n_chunk_recall_scored']} | {_fmt(agg['chunk_recall_at_k'])} "
+            f"| {_fmt(agg['chunk_mrr'], pct=False)} | {_fmt(agg['chunk_hit_at_1'])} |"
+        )
     return lines
 
 

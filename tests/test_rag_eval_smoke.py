@@ -104,6 +104,8 @@ def test_collect_records_structure(records):
         assert all(isinstance(i, int) for r in retrieved for i in r["substring_hits"])
         assert record["substring_format"] == 2
         assert record["split"] is None and record["origin"] is None and record["seed_id"] is None
+        # 기본 40건 셋의 note에는 그룹 접두사가 없으므로 doc_group은 키는 있고 값은 None
+        assert "doc_group" in record and record["doc_group"] is None
         # 시딩 조건 플래그(기본 off)
         assert record["chunk_context"] is False
         assert record["chunk_context_bm25"] is False
