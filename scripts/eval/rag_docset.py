@@ -53,6 +53,8 @@ VALID_SPLITS = ("tune", "holdout")
 MAX_SUBSTRING_CHARS = 300
 VALID_SENSITIVITY = ("normal", "restricted")
 VALID_SOURCE_KINDS = ("document", "git_commit")
+# manifest note의 첫 ':' 앞 접두사로 표시하는 문서 그룹(리포트의 "문서 그룹별" 표용).
+DOC_GROUPS = ("long", "mid", "txt", "git", "xlong")
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,13 @@ class RagCase:
 def normalize_ws(text: str) -> str:
     """연속된 공백(개행·탭 포함)을 공백 하나로 줄이고 앞뒤를 자릅니다."""
     return re.sub(r"\s+", " ", text).strip()
+
+
+def doc_group_of(entry: DocEntry) -> str | None:
+    """entry.note의 첫 ':' 앞 접두사가 DOC_GROUPS에 속하면 그 값을, 아니면 None을 반환합니다."""
+    prefix, sep, _ = entry.note.partition(":")
+    prefix = prefix.strip()
+    return prefix if sep and prefix in DOC_GROUPS else None
 
 
 def load_manifest(path: Path = DEFAULT_MANIFEST) -> list[DocEntry]:

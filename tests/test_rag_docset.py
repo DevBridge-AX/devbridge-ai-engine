@@ -13,9 +13,11 @@ import pytest
 from app.core.rag.chunker import chunk_document
 from scripts.eval.rag_docset import (
     CaseAccess,
+    DOC_GROUPS,
     DocEntry,
     access_filter_for,
     doc_allowed,
+    doc_group_of,
     load_cases,
     load_manifest,
     normalize_ws,
@@ -307,3 +309,18 @@ def test_validate_substrings_missing_doc_key():
 def test_validate_substrings_other_expected_doc_is_allowed():
     cases = _sub_case(["abc"], expected=("d1", "d2"))
     assert validate_substrings(cases, {"d1": "abc", "d2": "abc", "d3": "x"}) == []
+
+
+def _entry_with_note(note):
+    return DocEntry("k", "f.md", "t", "markdown", None, "normal", "topic", note)
+
+
+@pytest.mark.parametrize("group", DOC_GROUPS)
+def test_doc_group_of_known_prefix(group):
+    assert doc_group_of(_entry_with_note(f"{group}: 설명 문구")) == group
+    assert doc_group_of(_entry_with_note(f" {group} : 공백 포함")) == group
+
+
+@pytest.mark.parametrize("note", ["short: 설명", "설명 문구만 있음", "long 설명: 접두사 아님", "", ":long"])
+def test_doc_group_of_unknown_or_no_colon(note):
+    assert doc_group_of(_entry_with_note(note)) is None

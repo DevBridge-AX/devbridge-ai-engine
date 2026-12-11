@@ -384,6 +384,55 @@ def test_render_markdown_old_format_has_no_chunk_table():
     assert md.splitlines()[-1].startswith("out_of_corpus top similarity")
 
 
+def test_compute_metrics_doc_groups():
+    records = [
+        _crec("a", "single_doc", ["x"], [[0]], doc_group="long"),
+        _crec("b", "single_doc", ["x"], [[]], doc_group="long"),
+        _crec("c", "single_doc", ["x"], [[], [0]], doc_group="git"),
+        _crec("d", "single_doc", ["x"], [[0]], doc_group=None),
+        _crec("e", "single_doc", ["x"], [[0]]),
+    ]
+    m = compute_metrics(records, k=5)
+    assert set(m["doc_groups"]) == {"long", "git"}
+    assert m["doc_groups"]["long"]["n"] == 2
+    assert m["doc_groups"]["long"]["n_chunk_recall_scored"] == 2
+    assert m["doc_groups"]["long"]["chunk_recall_at_k"] == pytest.approx(0.5)
+    assert m["doc_groups"]["long"]["chunk_hit_at_1"] == pytest.approx(0.5)
+    assert m["doc_groups"]["git"]["n"] == 1
+    assert m["doc_groups"]["git"]["chunk_mrr"] == pytest.approx(0.5)
+    assert m["overall"]["n"] == 5
+
+
+def test_compute_metrics_no_doc_groups_key():
+    assert "doc_groups" not in compute_metrics([_crec("a", "single_doc", ["x"], [[0]])], k=5)
+    all_none = [_crec("a", "single_doc", ["x"], [[0]], doc_group=None)]
+    assert "doc_groups" not in compute_metrics(all_none, k=5)
+
+
+def test_render_markdown_doc_group_table_order_and_absence():
+    with_group = [
+        _crec("a", "single_doc", ["x"], [[0]], doc_group="git"),
+        _crec("b", "single_doc", ["x"], [[0]], doc_group="xlong"),
+        _crec("c", "single_doc", ["x"], [[]], doc_group="long"),
+        _crec("d", "single_doc", ["x"], [[0]], doc_group="mid"),
+        _crec("e", "single_doc", ["x"], [[0]], doc_group="txt"),
+        _crec("f", "single_doc", ["x"], [[0]], doc_group="zzz"),
+    ]
+    md = render_markdown(compute_metrics(with_group, k=5))
+    assert "| 문서 그룹 | n | 채점 n | 청크 recall@5 | 청크 MRR | 청크 hit@1 |" in md
+    table = md.split("| 문서 그룹")[1].splitlines()[2:]
+    assert [line.split("|")[1].strip() for line in table] == ["long", "mid", "xlong", "txt", "git", "zzz"]
+    assert "| long | 1 | 1 | 0.0% | 0.000 | 0.0% |" in md
+    assert md.index("| 구분 |") < md.index("\n\n| 문서 그룹")
+    assert "doc_group:" not in md
+
+    without = [{k: v for k, v in r.items() if k != "doc_group"} for r in with_group]
+    plain = render_markdown(compute_metrics(without, k=5))
+    assert "문서 그룹" not in plain
+    # 그룹 표를 제외한 나머지 출력은 doc_group 유무와 같다
+    assert md.split("\n\n| 문서 그룹")[0] == plain
+
+
 def test_render_markdown_new_format_adds_chunk_table():
     records = [
         _crec("a", "single_doc", ["x", "y"], [[0], []], split="tune", origin="seed"),

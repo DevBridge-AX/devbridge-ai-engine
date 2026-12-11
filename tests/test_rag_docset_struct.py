@@ -321,3 +321,6 @@ def test_offline_smoke_on_real_dataset(monkeypatch, isolated_env, entries, cases
     assert {"tune", "holdout"} <= metrics["splits"].keys()
     assert "seed" in metrics["origins"]
     assert metrics["overall"]["n_chunk_recall_scored"] == 60
+    assert all(r["doc_group"] in {"long", "mid", "txt", "git", "xlong"} for r in records)
+    assert all(r["doc_group"] == "git" for r in records if r["category"] == "git_commit")
+    assert "doc_groups" in rag_eval.compute_metrics(records, k=_TOP_K)
