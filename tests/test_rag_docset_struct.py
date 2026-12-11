@@ -1,5 +1,5 @@
 """
-구조·Git 문서 셋(A2) 데이터 무결성 테스트와 오프라인 스모크.
+구조·Git 문서 셋(A2, 긴 문서 보강 A2b) 데이터 무결성 테스트와 오프라인 스모크.
 
 scripts/eval/datasets/rag_docset_struct/ 와 rag_cases_struct.jsonl 의 구성을 고정합니다.
 임베딩은 결정적 가짜로 대체하며 네트워크/LLM 호출은 없습니다.
@@ -14,6 +14,7 @@ from collections import Counter
 import pytest
 
 from app.config import get_settings
+from app.core.rag.chunker import chunk_document
 from app.core.embeddings.embedder import EmbedResult
 from app.db.vector_store import get_vector_store
 from app.pipelines.git_ingestion import _build_commit_text
@@ -36,12 +37,15 @@ _TOP_K = 5
 _INGEST_TYPES = {"SPEC", "DESIGN", "REPORT", "MEETING_NOTE", "ETC"}
 _HASH_RE = re.compile(r"^[0-9a-f]{40}$")
 _EXPECTED_DISTRIBUTION = {
-    "long_doc_section": (11, 5),
-    "table_lookup": (8, 4),
-    "code_block": (7, 3),
+    "long_doc_section": (15, 7),
+    "table_lookup": (10, 5),
+    "code_block": (9, 4),
     "git_commit": (11, 5),
     "plain_text": (4, 2),
 }
+_N_CASES = 72
+# 긴 문서 보강(xlong) 씨앗: 문서당 4건(섹션 2, 표 1, 코드 1)
+_XLONG_PER_DOC = {"long_doc_section": 2, "table_lookup": 1, "code_block": 1}
 
 
 @pytest.fixture(scope="module")
@@ -69,8 +73,16 @@ def _docs(entries, prefix):
 
 
 def _analyze(text: str) -> dict:
-    """코드 펜스 바깥의 마크다운 구조(헤더, 표)와 코드 블록을 센다."""
+    """코드 펜스 바깥의 마크다운 구조(헤더, 표)와 코드 블록을 센다.
+
+    h3_titles는 H3 제목 목록, table_rows는 표의 줄마다 (줄 시작 오프셋, 줄 끝 오프셋, 표 번호, 데이터 행 번호)이며
+    데이터 행 번호는 1부터다(헤더·구분선은 0 이하).
+    """
     headers = 0
+    h3_titles: list[str] = []
+    row_spans: list[tuple[int, int, int, int]] = []
+    pending: list[tuple[int, int]] = []
+    offset = 0
     blocks: list[list[str]] = []
     tables: list[int] = []  # 표마다 데이터 행 수
     current: list[str] | None = None
@@ -80,10 +92,14 @@ def _analyze(text: str) -> dict:
         nonlocal table_rows
         # 헤더 + 구분선 + 데이터 1행 이상이어야 표로 센다.
         if len(table_rows) >= 3:
+            row_spans.extend((start, end, len(tables), n - 1) for n, (start, end) in enumerate(pending))
             tables.append(len(table_rows) - 2)
         table_rows = []
+        pending.clear()
 
-    for line in text.splitlines():
+    for raw in text.splitlines(keepends=True):
+        start, offset = offset, offset + len(raw)
+        line = raw.rstrip("\n")
         if line.lstrip().startswith("```"):
             flush_table()
             if current is None:
@@ -97,12 +113,15 @@ def _analyze(text: str) -> dict:
             continue
         if line.startswith("|"):
             table_rows.append(line)
+            pending.append((start, offset))
             continue
         flush_table()
         if re.match(r"^#{2,3}\s", line):
             headers += 1
+        if line.startswith("### "):
+            h3_titles.append(line[4:].strip())
     flush_table()
-    return {"headers": headers, "blocks": blocks, "tables": tables}
+    return {"headers": headers, "blocks": blocks, "tables": tables, "h3_titles": h3_titles, "table_rows": row_spans}
 
 
 # ---------------------------------------------------------------------------
@@ -112,9 +131,10 @@ def _analyze(text: str) -> dict:
 
 def test_manifest_composition(entries):
     kinds = Counter(e.source_kind for e in entries)
-    assert len(entries) == 36
-    assert kinds == {"document": 16, "git_commit": 20}
+    assert len(entries) == 39
+    assert kinds == {"document": 19, "git_commit": 20}
     assert len(_docs(entries, "long")) == 6
+    assert len(_docs(entries, "xlong")) == 3
     assert len(_docs(entries, "mid")) == 6
     txt = _docs(entries, "txt")
     assert len(txt) == 4
@@ -149,6 +169,26 @@ def test_long_documents(entries, texts):
         assert any(any(line.startswith("#") for line in b) for b in info["blocks"]), e.doc_key
         assert len(info["tables"]) >= 2, (e.doc_key, info["tables"])
         assert max(info["tables"]) >= 15, (e.doc_key, info["tables"])
+
+
+def test_xlong_documents(entries, texts):
+    """긴 문서 보강(A2b): 상위 5개 청크가 문서의 1/3 이하가 되고, 같은 소제목이 섹션마다 반복된다."""
+    other_topics = {e.topic for e in load_manifest(DEFAULT_MANIFEST)}
+    other_topics |= {e.topic for e in entries if not e.note.startswith("xlong")}
+    xlong = _docs(entries, "xlong")
+    assert len({e.topic for e in xlong}) == 3
+    for e in xlong:
+        text = texts[e.doc_key]
+        info = _analyze(text)
+        assert e.topic not in other_topics, e.doc_key
+        assert 18000 <= len(text) <= 24000, (e.doc_key, len(text))
+        assert len(chunk_document(text, e.ingest_doc_type)) >= 14, e.doc_key
+        assert info["headers"] >= 50, (e.doc_key, info["headers"])
+        assert max(Counter(info["h3_titles"]).values()) >= 12, e.doc_key
+        assert len(info["blocks"]) >= 6, (e.doc_key, len(info["blocks"]))
+        assert sum(1 for b in info["blocks"] if any(line.startswith("#") for line in b)) >= 2, e.doc_key
+        assert len(info["tables"]) >= 3, (e.doc_key, info["tables"])
+        assert max(info["tables"]) >= 30, (e.doc_key, info["tables"])
 
 
 def test_mid_documents(entries, texts):
@@ -189,8 +229,8 @@ def test_commits(entries, commits):
 
 
 def test_cases_ids_and_origin(cases):
-    assert len(cases) == 60
-    assert [c.id for c in cases] == [f"s{i:03d}" for i in range(1, 61)]
+    assert len(cases) == _N_CASES
+    assert [c.id for c in cases] == [f"s{i:03d}" for i in range(1, _N_CASES + 1)]
     assert all(c.origin == "seed" and c.seed_id is None for c in cases)
 
 
@@ -247,6 +287,75 @@ def test_late_commit_substrings_and_forbidden(cases, texts):
 
 
 # ---------------------------------------------------------------------------
+# 긴 문서 보강(xlong) 씨앗 규칙
+# ---------------------------------------------------------------------------
+
+
+def _xlong_cases(cases, entries):
+    keys = {e.doc_key for e in _docs(entries, "xlong")}
+    return [c for c in cases if c.expected_doc_keys[0] in keys]
+
+
+def _answer_positions(case, text):
+    """정답 문구의 원문 내 시작 오프셋 목록. 원문에서 그대로 복사한 문구여야 한다."""
+    positions = [text.find(sub) for sub in case.expected_substrings]
+    assert all(p >= 0 for p in positions), case.id
+    return positions
+
+
+def test_xlong_cases_distribution(cases, entries):
+    xlong = _xlong_cases(cases, entries)
+    assert [c.id for c in xlong] == [f"s{i:03d}" for i in range(61, _N_CASES + 1)]
+    by_doc: dict[str, list] = {}
+    for c in xlong:
+        assert len(c.expected_doc_keys) == 1, c.id
+        by_doc.setdefault(c.expected_doc_keys[0], []).append(c)
+    assert len(by_doc) == 3
+    for key, group in by_doc.items():
+        assert Counter(c.category for c in group) == _XLONG_PER_DOC, key
+        assert {c.split for c in group} == {"tune", "holdout"}, key
+
+
+def test_xlong_answer_positions(cases, entries, texts):
+    """문서마다 뒤 1/3에 1건 이상, 전체 12건 중 앞 1/3은 3건 이하, 같은 문서의 정답끼리 1,500자 이상."""
+    front = 0
+    by_doc: dict[str, list[tuple[str, int]]] = {}
+    for c in _xlong_cases(cases, entries):
+        key = c.expected_doc_keys[0]
+        first = _answer_positions(c, texts[key])[0]
+        front += first < len(texts[key]) / 3
+        by_doc.setdefault(key, []).append((c.id, first))
+    assert front <= 3
+    for key, items in by_doc.items():
+        assert any(pos >= len(texts[key]) * 2 / 3 for _, pos in items), key
+        ordered = sorted(pos for _, pos in items)
+        assert all(b - a >= 1500 for a, b in zip(ordered, ordered[1:])), (key, ordered)
+
+
+def test_xlong_table_lookup_rows(cases, entries, texts):
+    """30행 이상 표의 20번째 행 이후를 묻는다."""
+    for c in _xlong_cases(cases, entries):
+        if c.category != "table_lookup":
+            continue
+        text = texts[c.expected_doc_keys[0]]
+        info = _analyze(text)
+        for pos in _answer_positions(c, text):
+            span = next((s for s in info["table_rows"] if s[0] <= pos < s[1]), None)
+            assert span is not None, c.id
+            _, _, table_idx, row = span
+            assert info["tables"][table_idx] >= 30, (c.id, info["tables"][table_idx])
+            assert row > 20, (c.id, row)
+
+
+def test_xlong_substrings_occur_once(cases, entries, texts):
+    """형제 섹션끼리 값이 같으면 어느 섹션의 청크든 정답이 되므로, 정답 문구는 문서 안에서 한 번만 나온다."""
+    for c in _xlong_cases(cases, entries):
+        text = normalize_ws(texts[c.expected_doc_keys[0]])
+        for sub in c.expected_substrings:
+            assert text.count(normalize_ws(sub)) == 1, (c.id, sub[:40])
+
+
+# ---------------------------------------------------------------------------
 # preserve_report (오프라인, 수치는 고정하지 않음)
 # ---------------------------------------------------------------------------
 
@@ -255,8 +364,8 @@ def test_late_commit_substrings_and_forbidden(cases, texts):
 def test_preserve_report_on_real_dataset(entries, cases, force, mode):
     report = preserve_report(entries, cases, force_doc_type=force)
     assert report["doc_type_mode"] == mode
-    assert len(report["cases"]) == 60
-    assert report["overall"]["n_cases"] == 60
+    assert len(report["cases"]) == _N_CASES
+    assert report["overall"]["n_cases"] == _N_CASES
     assert set(report["chunk_counts"]["by_source_kind"]) == {"document", "git_commit"}
     groups = [report["overall"], *report["categories"].values(), *report["splits"].values()]
     for g in groups:
@@ -309,7 +418,7 @@ def test_offline_smoke_on_real_dataset(monkeypatch, isolated_env, entries, cases
 
     records = asyncio.run(rag_eval._collect_records(None, _TOP_K, STRUCT_MANIFEST, STRUCT_CASES))
 
-    assert len(records) == 60
+    assert len(records) == _N_CASES
     manifest_keys = {e.doc_key for e in entries}
     keys = {i["doc_key"] for r in records for i in r["retrieved"]}
     assert not any(k.startswith("unknown:") for k in keys)
@@ -320,7 +429,8 @@ def test_offline_smoke_on_real_dataset(monkeypatch, isolated_env, entries, cases
     metrics = rag_eval.compute_metrics(records, k=_TOP_K)
     assert {"tune", "holdout"} <= metrics["splits"].keys()
     assert "seed" in metrics["origins"]
-    assert metrics["overall"]["n_chunk_recall_scored"] == 60
+    assert metrics["overall"]["n_chunk_recall_scored"] == _N_CASES
+    assert metrics["doc_groups"]["xlong"]["n"] == 12
     assert all(r["doc_group"] in {"long", "mid", "txt", "git", "xlong"} for r in records)
     assert all(r["doc_group"] == "git" for r in records if r["category"] == "git_commit")
     assert "doc_groups" in rag_eval.compute_metrics(records, k=_TOP_K)
