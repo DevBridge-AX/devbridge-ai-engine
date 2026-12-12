@@ -107,6 +107,54 @@ PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-YYYYmmd
 - 오프라인 검증: `python -m pytest tests/test_rag_docset.py tests/test_rag_eval_metrics.py`
 - 배관 스모크: `tests/test_rag_eval_smoke.py`가 임베딩을 모킹해 `--live` 경로(시딩, retrieve, 캐시, 리포트)를 오프라인으로 검증한다(품질 아님, plumbing only).
 
+### 순위 목록 기록과 후보 풀 모의
+
+하이브리드 검색은 벡터와 BM25에서 각각 `top_k × 3`개를 가져와 RRF(k=60)로 합친다. 풀 크기나 병합 규칙을 바꿨을 때의 결과를 조건마다 다시 실행하지 않고 보려고, 케이스마다 두 순위 목록을 한 번 저장해 두고 나머지는 저장된 목록으로 계산한다.
+
+```bash
+# 1) 순위 목록을 함께 저장 (임베딩 호출 수는 그대로, LLM 호출 없음)
+RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live --dump-ranks [N] [...]
+
+# 2) 저장된 목록으로 변형별 지표 계산 (API 호출 없음)
+PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl --pool-sim [--include-holdout]
+```
+
+**기록 (`--dump-ranks`)**
+
+- 케이스마다 벡터와 BM25 후보 목록을 N건(값을 생략하면 60)까지 저장한다. 접근 제어로 거르기 **전**의 목록이고, 걸러지는 청크는 `allowed: false`로 표시한다.
+- 추가되는 레코드 필드: `vector_ranked`(`doc_key`, `chunk_index`, `allowed`, `substring_hits`, `score`), `bm25_ranked`(같은 키 + `rank`), `retrieve_k`, `acl_restricted`. `retrieved`·`reranked` 항목에는 `chunk_index`가 붙는다. 청크 원문은 저장하지 않는다.
+- 청크는 `doc_key` + `chunk_index`로 식별한다. DB의 청크 id는 실행마다 달라지지만 이 쌍은 청커가 같으면 실행이 달라도 같은 청크를 가리킨다.
+- N은 `retrieve_k × 6` 이상이어야 한다(`--rerank`면 `retrieve_k`는 `RERANK_CANDIDATES`). 접근 제어 재조회가 풀을 두 배로 늘리기 때문이다. 모자라면 인자 오류로 끝난다.
+- `BM25_ENABLED=false`에서는 쓸 수 없다. 벡터 단독 수치는 모의에서 나온다.
+- `.meta.json`에 `dump_ranks`, `retrieve_k`, `corpus_chunks`가 추가된다.
+- 옵션을 쓰지 않으면 레코드, 메타, 리포트는 이전과 같다.
+
+**모의 (`--pool-sim`)**
+
+출력은 다음 순서다.
+
+1. 일치 검사 한 줄. 저장된 목록으로 현행 규칙을 다시 계산한 결과가 그 실행의 실제 `retrieved`와 같은지 전 케이스에서 비교한다. 불일치가 1건이라도 있으면 그 캐시의 모의 수치는 쓰지 않는다.
+2. 변형별 전체 지표 표(문서 recall@k, 청크 recall@k, 청크 MRR, 청크 hit@1).
+3. 카테고리별 청크 recall@k, 청크 hit@1 표.
+4. 풀 15·30·60의 구성 표: 양쪽 목록에 공통인 청크 수, 상위 5개 중 공통 청크 비율, 정답 청크가 어느 목록에 있었는지(같은 청크가 양쪽에 / 양쪽에 있지만 서로 다른 청크 / 벡터에만 / BM25에만 / 없음).
+5. 정답 청크가 벡터 목록에만 있던 케이스의 벡터 순위와 병합 뒤 순위(풀 15, 30).
+
+변형은 코드에 고정돼 있다(`scripts/eval/rag_pool_sim.py`의 `VARIANTS`, 24개). 결과를 본 뒤 변형을 더하지 않는다.
+
+| 묶음 | 변형 | 보는 것 |
+| --- | --- | --- |
+| P | `current`(풀 `top_k × 3`, 접근 제한 재조회 포함), `pool5`~`pool60` (상위 5) | 풀 크기에 따른 차이. `pool15`가 리랭커를 끈 경로, `pool30`이 리랭커를 켠 경로의 풀이다 |
+| V/B | `vector_top5`, `vector_top10`, `bm25_top5`, `bm25_top10` | 벡터 단독, BM25 단독 |
+| C | `cand10_current`, `cand10_pool15`, `cand10_pool60` (상위 10) | 리랭커가 받는 후보 10건에 정답 청크가 들어 있는 비율 |
+| K | `k10_pool15`, `k10_pool30`, `k20_pool15`, `k20_pool30` | RRF k를 줄였을 때 |
+| W | `w0.5_pool15`, `w0.5_pool30`, `w0.7_pool15`, `w0.7_pool30` | BM25 쪽 가중을 낮췄을 때 |
+| U | `union10` | 풀 15 하이브리드 상위 5건 뒤를 같은 풀의 벡터 순위로 채운 후보 10건 |
+
+- 기본은 `split`이 `tune`이거나 없는 케이스만 집계한다. `--include-holdout`을 주면 홀드아웃도 집계하지만, 케이스 id가 나오는 줄에는 튜닝셋만 적고 홀드아웃은 건수만 적는다.
+- 기록 깊이가 변형의 풀보다 얕으면 그 변형은 건너뛰고 이름을 따로 적는다.
+- 현행 규칙에서는 풀이 61개 이하이면 양쪽 목록에 다 있는 청크가 한쪽에만 있는 청크를 순위와 상관없이 이긴다(`2/(60+p) > 1/61`은 `p < 62`와 같다). 구성 표는 이 성질이 실제로 몇 건에 영향을 주는지 보기 위한 것이다.
+- 모의가 운영 검색과 같은지는 세 가지로 확인한다: 현행 병합 함수(`retriever._rrf_merge`)와의 결과 순서 비교(무작위 합성 목록 300벌), 임베딩을 모킹한 기본 셋 80건과 `--rerank` 실행의 일치 검사, 접근 제한 재조회가 일어나는 문서 셋의 일치 검사(`tests/test_rag_pool_sim.py`, `tests/test_rag_eval_smoke.py`). 근사 검색을 쓰는 벡터스토어에서 깊이 60 목록의 앞부분이 실제 검색 결과와 같은지는 라이브 실행의 일치 검사로 본다.
+
 ## 구조·Git 문서 셋 (R-7.0 A2)
 
 기존 40건은 모두 마크다운이고 문서당 평균 청크가 1.5개이며, 코드 블록과 Git 커밋이 없고 시딩이 `"md"`로 고정되어 있었다.
