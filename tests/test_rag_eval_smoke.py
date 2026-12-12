@@ -434,3 +434,111 @@ def test_dump_ranks_rerank_structure(monkeypatch):
         assert _DUMP_KEYS <= record.keys()
         assert all(isinstance(r["chunk_index"], int) for r in record["retrieved"])
         assert all(isinstance(r["chunk_index"], int) for r in record["reranked"])
+
+
+# ---------------------------------------------------------------------------
+# --pool-sim (오프라인 풀·병합 모의)
+# ---------------------------------------------------------------------------
+
+
+def test_pool_sim_consistency_with_retrieve(dump_records):
+    from scripts.eval import rag_pool_sim
+
+    assert rag_pool_sim.consistency(dump_records) == []
+    # 접근 제한 케이스가 검증 대상에 포함됐는지 확인한다. 기본 40건 셋은 청크가 적어 첫 풀이 차지 않으므로
+    # 재조회 경로는 이 셋에서 실행되지 않으며, 그 경로는 tests/test_rag_pool_sim.py의 합성 케이스가 검증한다.
+    assert any(r["acl_restricted"] for r in dump_records)
+
+
+def test_pool_sim_consistency_with_rerank_dump(monkeypatch):
+    import asyncio
+
+    from app.core.llm.provider import LLMUsage
+    from app.core.rag import reranker
+    from scripts.eval import rag_pool_sim
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+
+    async def fake_call(model, messages, system, **kwargs):
+        return json.dumps({"ranking": list(range(10, 0, -1))}), LLMUsage(model, 1, 1)
+
+    monkeypatch.setattr(reranker, "call_with_model", fake_call)
+    records = asyncio.run(rag_eval._collect_records(None, _TOP_K, rerank=True, dump_ranks=60))
+    assert all(r["retrieve_k"] == 10 for r in records)
+    assert rag_pool_sim.consistency(records) == []
+
+
+def test_pool_sim_flag_validation(tmp_path):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--pool-sim"])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--include-holdout", "--from-cache", str(tmp_path / "x.jsonl")])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--pool-sim"])
+
+
+def test_pool_sim_plain_cache_returns_2(records, tmp_path, capsys):
+    path = tmp_path / "plain.jsonl"
+    rag_eval.save_cache(path, records)
+    assert rag_eval.main(["--from-cache", str(path), "--pool-sim"]) == 2
+    captured = capsys.readouterr()
+    assert "--dump-ranks" in captured.err and captured.out == ""
+
+
+def test_pool_sim_on_dump_cache(dump_records, tmp_path, capsys):
+    path = tmp_path / "dump.jsonl"
+    rag_eval.save_cache(path, dump_records)
+    assert rag_eval.main(["--from-cache", str(path), "--pool-sim"]) == 0
+    out = capsys.readouterr().out
+    assert f"일치 검사: {_N_CASES}건 중 불일치 0건" in out
+    assert "| current |" in out
+    # 메타가 없으면 가장 긴 목록 길이로 깊이를 추정한다
+    assert "기록 깊이 60" in out
+
+
+def test_pool_sim_matches_retrieve_on_acl_refetch(monkeypatch, tmp_path):
+    """접근 제한 재조회(풀 2배)가 실제로 일어나는 조건에서도 모의 결과가 retrieve와 같아야 한다.
+
+    기본 40건 셋은 재조회를 타지 않으므로, 앞의 3건만 남기고 나머지 문서를 restricted로 바꾼 manifest를 쓴다.
+    """
+    import asyncio
+
+    from scripts.eval import rag_pool_sim as sim
+    from scripts.eval.rag_docset import DEFAULT_CASES, DEFAULT_MANIFEST
+
+    docs = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+    for i, doc in enumerate(docs):
+        doc["file"] = str(DEFAULT_MANIFEST.parent / doc["file"])
+        if i >= 3:
+            doc["sensitivity_level"] = "restricted"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(docs, ensure_ascii=False), encoding="utf-8")
+
+    lines = []
+    for line in DEFAULT_CASES.read_text(encoding="utf-8").splitlines()[:12]:
+        case = json.loads(line)
+        case["access"] = {"accessible_task_ids": None, "can_view_restricted": False}
+        lines.append(json.dumps(case, ensure_ascii=False))
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    records = asyncio.run(
+        rag_eval._collect_records(None, _TOP_K, manifest_path=manifest, cases_path=cases, dump_ranks=_DUMP_DEPTH)
+    )
+
+    def pairs(items):
+        return [(i["doc_key"], i["chunk_index"]) for i in items]
+
+    refetched = changed = 0
+    for record in records:
+        vector, bm25 = record["vector_ranked"], record["bm25_ranked"]
+        pool = _TOP_K * 3
+        first = sim.fuse(vector, bm25, pool=pool, top_k=_TOP_K)
+        page_full = len(vector[:pool]) >= pool or sum(1 for i in bm25 if i["rank"] < pool) >= pool
+        if record["acl_restricted"] and len(first) < _TOP_K and page_full:
+            refetched += 1
+            changed += pairs(first) != pairs(sim.fuse(vector, bm25, pool=pool * 2, top_k=_TOP_K))
+    assert refetched > 0 and changed > 0
+    assert sim.consistency(records) == []

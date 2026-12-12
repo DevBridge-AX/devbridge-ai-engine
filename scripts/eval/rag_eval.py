@@ -20,6 +20,10 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   N건까지 레코드에 함께 저장합니다(vector_ranked, bm25_ranked, retrieve_k, acl_restricted, retrieved의 chunk_index).
   후보 풀 크기와 병합 규칙을 오프라인에서 다시 계산하기 위한 용도이며, 접근 제어 재조회가 풀을 retrieve_k x 6까지 늘리므로
   N은 retrieve_k x 6 이상이어야 합니다. 하이브리드 경로 전용이라 BM25_ENABLED=true가 필요합니다(청크 원문은 저장하지 않음).
+- --pool-sim: --from-cache와 함께 쓰며, --dump-ranks로 저장한 캐시의 순위 목록으로 후보 풀 크기·병합 규칙 변형을
+  오프라인에서 다시 계산해 변형별 지표, 풀 구성 표, 벡터에만 있는 정답 케이스를 출력합니다(API 호출 없음).
+  기본은 split이 tune이거나 없는 케이스만 집계하며 --include-holdout(--pool-sim 전용)을 주면 holdout도 포함합니다.
+  순위 목록이 없는 캐시는 안내를 stderr에 출력하고 종료 코드 2를 반환합니다.
 - --live 실행 시 결과 jsonl 옆에 <jsonl 이름>.meta.json(doc_type_mode, 데이터셋 sha256, git sha, 시딩 청크 수/임베딩 토큰 등)을
   함께 저장합니다. --dump-ranks를 쓰지 않으면 케이스별 레코드 형태는 바뀌지 않습니다.
 
@@ -28,7 +32,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
         [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
         [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
-    PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl
+    PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
 
 자세한 내용은 docs/rag-eval.md 를 참고하세요.
 """
@@ -464,12 +468,26 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="--live 시 벡터·BM25 후보 순위 목록을 접근 제어 필터 이전 기준으로 N건까지 저장 (값 없이 쓰면 60).",
     )
+    parser.add_argument(
+        "--pool-sim",
+        action="store_true",
+        help="--from-cache 시 순위 목록(--dump-ranks 캐시)으로 후보 풀·병합 변형을 오프라인 모의합니다.",
+    )
+    parser.add_argument(
+        "--include-holdout",
+        action="store_true",
+        help="--pool-sim 시 holdout 케이스도 집계에 포함합니다(기본은 tune/split 없음만).",
+    )
     args = parser.parse_args(argv)
 
     if args.live and args.from_cache:
         parser.error("--live와 --from-cache는 동시에 지정할 수 없습니다.")
     if args.rerank and not args.live:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
+    if args.pool_sim and not args.from_cache:
+        parser.error("--pool-sim은 --from-cache와 함께만 사용할 수 있습니다.")
+    if args.include_holdout and not args.pool_sim:
+        parser.error("--include-holdout은 --pool-sim과 함께만 사용할 수 있습니다.")
     if args.dump_ranks and not args.live:
         parser.error("--dump-ranks는 --live와 함께만 사용할 수 있습니다.")
     if args.dump_ranks < 0:
@@ -491,15 +509,37 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.from_cache:
         meta_file = _meta_path(args.from_cache)
-        if meta_file.exists():
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else None
+        cached = load_cache(args.from_cache)
+        if args.pool_sim and not any("vector_ranked" in r for r in cached):
+            print(
+                "이 캐시에는 벡터·BM25 순위 목록이 없습니다. --live --dump-ranks로 다시 수집하세요.",
+                file=sys.stderr,
+            )
+            return 2
+        if meta is not None:
             seeding = meta.get("seeding") or {}
             print(
                 f"실행 조건: doc_type_mode={meta.get('doc_type_mode')}, "
                 f"청크 수={seeding.get('chunks_by_source_type')}, "
                 f"임베딩 토큰={seeding.get('embedding_provider_tokens')}\n"
             )
-        print(_render_report(load_cache(args.from_cache), args.top_k))
+        if args.pool_sim:
+            from scripts.eval.rag_pool_sim import record_depth, render_pool_sim_markdown
+
+            depth = (meta or {}).get("dump_ranks") or max(
+                (record_depth(r) for r in cached if "vector_ranked" in r), default=0
+            )
+            print(
+                render_pool_sim_markdown(
+                    cached,
+                    depth=depth,
+                    corpus_chunks=(meta or {}).get("corpus_chunks"),
+                    include_holdout=args.include_holdout,
+                )
+            )
+            return 0
+        print(_render_report(cached, args.top_k))
         return 0
 
     if args.live:
