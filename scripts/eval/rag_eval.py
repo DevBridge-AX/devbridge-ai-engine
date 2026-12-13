@@ -24,6 +24,13 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   오프라인에서 다시 계산해 변형별 지표, 풀 구성 표, 벡터에만 있는 정답 케이스를 출력합니다(API 호출 없음).
   기본은 split이 tune이거나 없는 케이스만 집계하며 --include-holdout(--pool-sim 전용)을 주면 holdout도 포함합니다.
   순위 목록이 없는 캐시는 안내를 stderr에 출력하고 종료 코드 2를 반환합니다.
+- --structure-report [--verbose]: API 없이 청크 구조 지표(블록 절단율, 원문 일치율, Git 문맥 보유율, 청크 통계)를 출력합니다.
+  --manifest, --force-doc-type을 따르며 --live/--from-cache와 함께 쓸 수 없습니다.
+- --bm25-only: 임베딩 없이 코퍼스를 청킹·BM25 색인해 BM25 단독 결과를 data/eval/rag-bm25-{ts}.jsonl(또는 --out)과
+  메타 파일로 저장하고 리포트를 출력합니다(API 호출 없음). 접근 제어가 없는 셋(구조·Git 셋)에만 쓰며 split이 holdout인
+  케이스는 기본으로 계산·저장하지 않습니다(--include-holdout으로 포함).
+- --fuse-with <캐시>: --bm25-only와 함께 쓰며, --dump-ranks 캐시의 벡터 순위(vector_ranked)에 지금 코드의 BM25 목록을
+  병합한 하이브리드 결과(mode=bm25_fused)를 만듭니다. 캐시와 청커 버전이 다르면 오류로 끝납니다.
 - --live 실행 시 결과 jsonl 옆에 <jsonl 이름>.meta.json(doc_type_mode, 데이터셋 sha256, git sha, 시딩 청크 수/임베딩 토큰 등)을
   함께 저장합니다. --dump-ranks를 쓰지 않으면 케이스별 레코드 형태는 바뀌지 않습니다.
 
@@ -33,6 +40,9 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
         [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
+    PYTHONPATH=. python3 scripts/eval/rag_eval.py --structure-report [--verbose] [--manifest PATH] [--force-doc-type VALUE]
+    PYTHONPATH=. python3 scripts/eval/rag_eval.py --bm25-only [--manifest PATH] [--cases PATH] [--top-k N] [--out PATH]
+        [--include-holdout] [--fuse-with data/eval/rag-....jsonl]
 
 자세한 내용은 docs/rag-eval.md 를 참고하세요.
 """
@@ -54,9 +64,12 @@ from scripts.eval.rag_docset import (
     doc_group_of,
     load_cases,
     load_manifest,
+    chunk_corpus,
     preserve_report,
     seed_docset_async,
+    structure_report,
 )
+from scripts.eval.chunk_structure_metrics import render_structure_markdown
 from scripts.eval.rag_eval_metrics import (
     compute_metrics,
     has_reranked,
@@ -415,6 +428,72 @@ def _render_report(records: list[dict], k: int) -> str:
     )
 
 
+def _write_bm25_meta(out_path: Path, args, corpus_chunks: int, mode: str) -> None:
+    """--bm25-only 결과의 메타 파일을 씁니다(--live 메타와 같은 형식에 mode 등을 더하고 시딩 통계는 없음)."""
+    meta = {
+        "mode": mode,
+        "doc_type_mode": f"forced:{args.force_doc_type}" if args.force_doc_type else "manifest",
+        "manifest": str(args.manifest),
+        "cases": str(args.cases),
+        "dataset_sha256": dataset_sha256(args.manifest, args.cases),
+        "git_sha": _git_sha(),
+        "top_k": args.top_k,
+        "rerank": False,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "corpus_chunks": corpus_chunks,
+        "include_holdout": bool(args.include_holdout),
+    }
+    if args.fuse_with:
+        meta["fuse_with"] = str(args.fuse_with)
+    _meta_path(out_path).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_bm25_only(args) -> int:
+    """--bm25-only(+--fuse-with) 실행. API 호출 없이 BM25 단독 또는 저장된 벡터 순위와의 병합 결과를 저장·출력합니다."""
+    from scripts.eval import rag_bm25_eval
+
+    entries = load_manifest(args.manifest)
+    all_cases = load_cases(args.cases)
+    reason = rag_bm25_eval.acl_violation(entries, all_cases)
+    if reason:
+        print(rag_bm25_eval.ACL_ERROR.format(reason=reason), file=sys.stderr)
+        return 1
+    cases = rag_bm25_eval.select_cases(all_cases, args.include_holdout)
+    corpus = chunk_corpus(entries, args.force_doc_type)
+
+    if args.fuse_with:
+        cached = load_cache(args.fuse_with)
+        if not cached or not all("vector_ranked" in r for r in cached):
+            print(
+                "이 캐시에는 벡터 순위 목록이 없습니다. --live --dump-ranks로 다시 수집하세요.",
+                file=sys.stderr,
+            )
+            return 2
+        meta_file = _meta_path(args.fuse_with)
+        meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+        error = rag_bm25_eval.validate_fuse_cache(cached, corpus, meta.get("corpus_chunks"))
+        if error:
+            print(error, file=sys.stderr)
+            return 1
+        try:
+            records = rag_bm25_eval.collect_fused_records(cases, entries, corpus, cached, args.top_k)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        mode = "bm25_fused"
+    else:
+        records = rag_bm25_eval.collect_bm25_records(cases, entries, corpus, args.top_k)
+        mode = "bm25_only"
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = args.out or _DEFAULT_CACHE_DIR / f"rag-bm25-{stamp}.jsonl"
+    save_cache(out_path, records)
+    _write_bm25_meta(out_path, args, len(corpus), mode)
+    print(f"수집 완료: {len(records)}건 (mode={mode}) -> {out_path}\n")
+    print(_render_report(records, args.top_k))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -478,7 +557,37 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="--pool-sim 시 holdout 케이스도 집계에 포함합니다(기본은 tune/split 없음만).",
     )
+    parser.add_argument(
+        "--structure-report",
+        action="store_true",
+        help="API 없이 청크 구조 지표(블록 절단율, 원문 일치율, Git 문맥 보유율, 청크 통계)를 출력합니다.",
+    )
+    parser.add_argument("--verbose", action="store_true", help="--structure-report 시 문서별 행과 잘린 블록 목록도 출력.")
+    parser.add_argument(
+        "--bm25-only",
+        action="store_true",
+        help="임베딩 없이 BM25 단독 평가(접근 제어가 없는 셋 전용, 홀드아웃은 기본 제외).",
+    )
+    parser.add_argument(
+        "--fuse-with",
+        type=Path,
+        default=None,
+        help="--bm25-only 시 --dump-ranks 캐시의 벡터 순위에 지금 코드의 BM25 목록을 병합해 하이브리드 결과를 만듭니다.",
+    )
     args = parser.parse_args(argv)
+
+    if args.structure_report:
+        if args.live or args.from_cache:
+            parser.error("--structure-report는 --live/--from-cache와 함께 쓸 수 없습니다.")
+    elif args.verbose:
+        parser.error("--verbose는 --structure-report와 함께만 사용할 수 있습니다.")
+    if args.bm25_only:
+        if args.live or args.from_cache or args.rerank or args.dump_ranks:
+            parser.error("--bm25-only는 --live/--from-cache/--rerank/--dump-ranks와 함께 쓸 수 없습니다.")
+    elif args.fuse_with:
+        parser.error("--fuse-with는 --bm25-only와 함께만 사용할 수 있습니다.")
+    if sum([args.structure_report, args.preserve_report, args.bm25_only]) > 1:
+        parser.error("--structure-report, --preserve-report, --bm25-only는 동시에 지정할 수 없습니다.")
 
     if args.live and args.from_cache:
         parser.error("--live와 --from-cache는 동시에 지정할 수 없습니다.")
@@ -486,8 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
     if args.pool_sim and not args.from_cache:
         parser.error("--pool-sim은 --from-cache와 함께만 사용할 수 있습니다.")
-    if args.include_holdout and not args.pool_sim:
-        parser.error("--include-holdout은 --pool-sim과 함께만 사용할 수 있습니다.")
+    if args.include_holdout and not (args.pool_sim or args.bm25_only):
+        parser.error("--include-holdout은 --pool-sim 또는 --bm25-only(--fuse-with 포함)와 함께만 사용할 수 있습니다.")
     if args.dump_ranks and not args.live:
         parser.error("--dump-ranks는 --live와 함께만 사용할 수 있습니다.")
     if args.dump_ranks < 0:
@@ -501,6 +610,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"--dump-ranks는 retrieve_k x 6 = {retrieve_k * 6} 이상이어야 합니다 "
                 "(접근 제어 재조회가 후보 풀을 retrieve_k x 6까지 늘리기 때문)."
             )
+
+    if args.structure_report:
+        report = structure_report(load_manifest(args.manifest), args.force_doc_type)
+        print(render_structure_markdown(report, verbose=args.verbose))
+        return 0
+
+    if args.bm25_only:
+        return _run_bm25_only(args)
 
     if args.preserve_report:
         report = preserve_report(load_manifest(args.manifest), load_cases(args.cases), args.force_doc_type)
@@ -610,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_render_report(records, args.top_k))
         return 0
 
-    parser.error("--live 또는 --from-cache 중 하나를 지정하세요.")
+    parser.error("--live, --from-cache, --bm25-only, --structure-report, --preserve-report 중 하나를 지정하세요.")
     return 2  # pragma: no cover
 
 
