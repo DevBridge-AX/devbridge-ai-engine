@@ -239,7 +239,72 @@ manifest `note`의 접두(`long`, `mid`, `xlong`, `txt`, `git`)가 문서 그룹
 - 같은 문서의 정답 문구끼리 원문에서 1,500자 이상 떨어져 있고, 정답 문구는 문서 안에서 한 번만 나온다.
 - 정답은 문서 내용과 구조만 보고 골랐고, 보존율을 확인한 뒤에는 씨앗을 고치지 않았다.
 
-증강(패러프레이즈)은 다음 단계에서 추가한다. holdout은 두 번(기준선, 최종)만 측정한다.
+증강(패러프레이즈)은 아래 "질문 증강 절차"로 추가한다. 지금은 도구만 있고 증강 케이스는 0건이다. holdout은 두 번(기준선, 최종)만 측정한다.
+
+### 질문 증강 절차
+
+씨앗마다 바꿔 쓴 질문을 2개까지 더해 표본을 늘린다. 사람이 검수해 `ok`로 판정한 것만 데이터셋에 들어간다. `scripts/eval/rag_augment.py`는 LLM, 임베딩, 네트워크를 호출하지 않는다. 질문을 새로 쓰는 일은 스크립트 밖에서 하고, 스크립트는 입력 내보내기, 후보 검증, 검수 표 만들기, 반영만 한다.
+
+| 단계 | 명령 | 결과 |
+| --- | --- | --- |
+| 1. 씨앗 검수 | `--export-seed-review` → 검수 → `--check-seed-review <csv>` | 씨앗 검수 CSV, `ng` 행과 고쳐 쓴 질문 목록 |
+| 2. 생성 입력 | `--export-input [--batch-size 24]` | 묶음별 입력 jsonl과 프롬프트 txt |
+| 3. 생성 | (스크립트 밖) 프롬프트대로 바꿔 써서 줄마다 `{"seed_id", "style", "question"}` | 생성 결과 jsonl |
+| 4. 후보 가져오기 | `--import-candidates <파일…> --generator <이름>` | 후보 jsonl(탈락 사유 포함), 요약 |
+| 4-1. 모자란 유형만 재생성 | `--export-input --only-missing <후보>` → 생성 → `--import-candidates … --merge <후보>` | 탈락했던 항목만 바뀌고 `attempt`가 늘어난다 |
+| 5. 1차 판정(선택) | `--export-precheck-input <후보>` → 판정 → `--set-precheck <판정> --candidates <후보>` | 후보에 `same` / `different` / `unsure` 기록 |
+| 6. 검수 | `--export-review <후보>` | 증강 검수 CSV |
+| 7. 반영 | `--apply-review <csv> --candidates <후보>` | 케이스 파일 끝에 paraphrase 케이스 추가 |
+
+```bash
+PYTHONPATH=. python3 scripts/eval/rag_augment.py --export-seed-review
+PYTHONPATH=. python3 scripts/eval/rag_augment.py --export-input
+PYTHONPATH=. python3 scripts/eval/rag_augment.py --import-candidates out-b1.jsonl out-b2.jsonl out-b3.jsonl --generator <이름>
+PYTHONPATH=. python3 scripts/eval/rag_augment.py --export-review data/eval/rag-augment-candidates-<ts>.jsonl
+PYTHONPATH=. python3 scripts/eval/rag_augment.py --apply-review <검수한 csv> --candidates data/eval/rag-augment-candidates-<ts>.jsonl
+```
+
+작업 파일은 `--out`을 주지 않으면 `data/eval/`(gitignore) 아래에 타임스탬프 이름으로 생긴다. 대상은 구조·Git 셋이다(`--manifest`, `--cases`의 기본값). 기존 40·80 셋은 증강하지 않는다.
+
+**유형 배정**: 씨앗 순번(파일 순서, 0부터)을 3으로 나눈 나머지에 따라 유형 2개를 돌려 가며 준다. 72건이면 유형별 48개다.
+
+| 유형 | 내용 | 배정 |
+| --- | --- | --- |
+| `colloquial` | 사내 메신저에서 묻듯 구어체 한 문장 | 나머지 0, 2 |
+| `keyword` | 검색창에 넣듯 핵심어만 나열 | 나머지 0, 1 |
+| `synonym` | 대상 이름·숫자·식별자가 아닌 일반 낱말을 다른 말로 바꾼 한 문장 | 나머지 1, 2 |
+
+**생성 입력**: 입력 레코드에는 `seed_id`, `question`, `styles`만 들어간다. 정답 문구, 문서 키, 카테고리, 메모는 입력과 프롬프트 어디에도 넣지 않는다(문서의 낱말을 그대로 가져다 쓰면 BM25에 유리한 질문이 된다). 프롬프트 문구는 코드(`build_generation_prompt`)에 있다. 한계: 생성 주체가 파일에 접근할 수 있는 환경에서 실행되면 "문서를 보지 않고 썼다"는 것은 프롬프트 지시 수준의 보장이다. 생성 주체는 후보 레코드의 `generator`에 남긴다.
+
+**자동 필터** (`scripts/eval/rag_augment_filters.py`, 탈락 사유는 후보의 `filter_reasons`에 기록):
+
+| 사유 | 탈락 조건 |
+| --- | --- |
+| `multiline` | 줄바꿈이 있음 |
+| `length` | 8자 미만 또는 200자 초과 |
+| `duplicate` | 공백·문장부호·대소문자를 무시하면 씨앗 질문, 다른 씨앗 질문, 먼저 통과한 다른 후보와 같음 |
+| `near_identical` | 씨앗 질문과 글자 bigram 자카드 유사도가 0.9 초과 |
+| `digits` | 숫자 집합이 씨앗 질문과 다름(`2회`를 `두 번`으로 바꿔도 탈락) |
+| `identifiers` | 영문 식별자 집합이 씨앗 질문과 다름(`p99`, `/me/points`, `NR_410` 등. 대소문자 무시) |
+| `answer_leak` | 정답 문구를 포함 |
+
+한글로 된 대상 이름(센터, 서비스, 큐 이름)은 필터가 잡지 못한다. 대신 정답 위의 섹션 제목에 있는 낱말 중 씨앗 질문에 들어 있던 것이 후보에서 빠지면 검수 CSV의 `flags`에 `target-term-missing:<낱말>`로 표시한다. 이 표시는 탈락에 쓰지 않는다.
+
+**검수 CSV**: UTF-8(BOM 포함)으로 쓰므로 표 프로그램에서 바로 열린다. 저장할 때도 UTF-8 CSV여야 한다. 검수 기준은 CSV 옆의 `.guide.txt`에 있다.
+
+- 씨앗 검수: `question`, `expected_substring`, `section_path`(정답 위의 `##` > `###` 제목), `answer_context`(정답 앞뒤 150자, 정답은 `【 】`로 표시), `flags`, `verdict`, `comment`. 기준은 (1) 실제 직원이 물을 법한 질문이다 (2) `expected_substring`이 그 질문의 답이다 (3) 문서의 다른 곳에서는 답할 수 없다 (4) 질문이 답을 미리 말하지 않는다. 씨앗은 스크립트가 고치지 않는다. 고친 뒤에 생성한다(씨앗이 바뀌면 그 씨앗의 후보는 쓸 수 없다).
+- 증강 검수: 필터를 통과한 후보만 나온다. `seed_question`, `candidate`, `expected_substring`, `flags`, `precheck`, `verdict`, `comment`. 기준은 (1) 씨앗과 같은 정답 문구로 답할 수 있다 (2) 대상이 유지됐다 (3) 숫자·식별자가 유지됐다 (4) 실제 직원이 쓸 법한 문장이다 (5) 정답을 미리 말하고 있지 않다. `flags`에 `header-only-clue`가 있는 줄(대상 이름이 섹션 제목에만 있는 씨앗)은 대상 이름부터 본다.
+- `precheck`는 참고용이다. 이 값으로 탈락시키지 않는다.
+
+**반영 규칙**:
+
+- `ok` 행만 케이스가 된다. id는 `<seed_id>-p1`(첫 번째 배정 유형) 또는 `-p2`(두 번째 배정 유형)이고, 한쪽만 `ok`여도 번호는 유형 위치를 따른다.
+- `origin: "paraphrase"`, `seed_id`, `note: "paraphrase: <유형>"`. `category`, `split`, `expected_doc_keys`, `forbidden_doc_keys`, `expected_substrings`, `access`는 씨앗 것을 그대로 쓴다.
+- 검수 중 `candidate`를 고쳐 쓴 행은 자동 필터를 다시 통과해야 하고 `note`에 `; edited`가 붙는다.
+- 빈 `verdict`, `ok`·`ng` 외의 값, 필터 통과 후보인데 행이 없는 경우, `seed_question`이 지금의 씨앗 질문과 다른 경우(낡은 CSV)는 오류이고 케이스 파일은 바뀌지 않는다.
+- 씨앗 줄은 바이트 단위로 그대로 두고 새 줄을 씨앗 순서로 뒤에 붙인다. 이미 paraphrase 케이스가 있는 파일에는 다시 반영하지 않는다.
+
+`tests/test_rag_docset_struct.py`의 증강 불변식 테스트가 반영 결과를 다시 검사한다(id 형식, 물려받은 필드, 유형 배정, 필터 통과, 줄 순서). 증강이 0건인 지금도 통과한다.
 
 ### 시딩
 
