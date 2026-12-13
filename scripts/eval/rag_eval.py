@@ -16,15 +16,23 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 - --preserve-report: API 없이(게이트 불필요) 코퍼스를 chunk_document로 청킹해 정답 문구 보존율을
   전체·카테고리·split별 표와 보존 실패 케이스 id로 출력합니다. 문서는 ingest_doc_type(또는 --force-doc-type),
   Git 커밋은 "git_diff"로 청킹합니다.
+- --dump-ranks [N]: --live와 함께 쓰며(값 없이 쓰면 60), 케이스마다 벡터·BM25 후보 순위 목록을 접근 제어 필터 이전 기준으로
+  N건까지 레코드에 함께 저장합니다(vector_ranked, bm25_ranked, retrieve_k, acl_restricted, retrieved의 chunk_index).
+  후보 풀 크기와 병합 규칙을 오프라인에서 다시 계산하기 위한 용도이며, 접근 제어 재조회가 풀을 retrieve_k x 6까지 늘리므로
+  N은 retrieve_k x 6 이상이어야 합니다. 하이브리드 경로 전용이라 BM25_ENABLED=true가 필요합니다(청크 원문은 저장하지 않음).
+- --pool-sim: --from-cache와 함께 쓰며, --dump-ranks로 저장한 캐시의 순위 목록으로 후보 풀 크기·병합 규칙 변형을
+  오프라인에서 다시 계산해 변형별 지표, 풀 구성 표, 벡터에만 있는 정답 케이스를 출력합니다(API 호출 없음).
+  기본은 split이 tune이거나 없는 케이스만 집계하며 --include-holdout(--pool-sim 전용)을 주면 holdout도 포함합니다.
+  순위 목록이 없는 캐시는 안내를 stderr에 출력하고 종료 코드 2를 반환합니다.
 - --live 실행 시 결과 jsonl 옆에 <jsonl 이름>.meta.json(doc_type_mode, 데이터셋 sha256, git sha, 시딩 청크 수/임베딩 토큰 등)을
-  함께 저장합니다. 케이스별 레코드 형태는 바뀌지 않습니다.
+  함께 저장합니다. --dump-ranks를 쓰지 않으면 케이스별 레코드 형태는 바뀌지 않습니다.
 
 사용법:
     RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live [--limit N] [--top-k 5]
         [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
-        [--rerank] [--rerank-interval SEC] [--rerank-retries N]
+        [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
-    PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl
+    PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
 
 자세한 내용은 docs/rag-eval.md 를 참고하세요.
 """
@@ -103,6 +111,7 @@ async def _collect_records(
     rerank_retries: int = 0,
     force_doc_type: str | None = None,
     seeding_stats: dict | None = None,
+    dump_ranks: int = 0,
 ) -> list[dict]:
     """tmp 워크스페이스를 시드하고 케이스마다 retrieve를 호출합니다. 게이트는 main의 책임입니다.
 
@@ -112,6 +121,8 @@ async def _collect_records(
     재시도해도 실패하면 마지막 결과를 기록합니다(앱 경로는 재시도 없이 fail-open).
     force_doc_type은 seed_docset_async로 전달됩니다. seeding_stats(dict)를 주면 시딩 직후 소스별 청크 수와
     임베딩 토큰 합계(chunks_by_source_type, embedding_provider_tokens)를 채워 줍니다(레코드에는 넣지 않음).
+    dump_ranks>0이면 벡터·BM25 후보 순위 목록(접근 제어 필터 이전, 각 dump_ranks건)과 retrieve_k, acl_restricted,
+    retrieved/reranked 항목의 chunk_index를 레코드에 추가합니다. 0이면 기존 레코드 형태 그대로입니다.
     """
     import os
 
@@ -150,27 +161,42 @@ async def _collect_records(
             records = []
             retrieve_k = max(top_k, get_settings().rerank_candidates) if rerank else top_k
 
-            def to_items(case, chunks) -> list[dict]:
+            def to_items(case, chunks, chunk_index_of: dict[int, int] | None = None) -> list[dict]:
                 items = []
                 for rank, c in enumerate(chunks, start=1):
                     # 청크 원문은 저장하지 않고 포함된 정답 문구의 인덱스만 기록합니다(공백 정규화 후 비교).
                     hits = substring_hits_for_chunk(c.content, case.expected_substrings)
-                    items.append(
-                        {
-                            "doc_key": id_to_key.get(str(c.source_id), f"unknown:{c.source_id}"),
-                            "similarity": c.similarity_score,
-                            "rank": rank,
-                            "substring_hit": bool(hits),
-                            "substring_hits": hits,
-                        }
-                    )
+                    item = {
+                        "doc_key": id_to_key.get(str(c.source_id), f"unknown:{c.source_id}"),
+                        "similarity": c.similarity_score,
+                        "rank": rank,
+                        "substring_hit": bool(hits),
+                        "substring_hits": hits,
+                    }
+                    if chunk_index_of is not None:
+                        item["chunk_index"] = chunk_index_of[c.chunk_id]
+                    items.append(item)
                 return items
 
             for case in cases:
-                chunks = await retriever.retrieve(
-                    case.question, workspace_id, db, retrieve_k, access=access_filter_for(case)
-                )
-                retrieved = to_items(case, chunks)
+                access = access_filter_for(case)
+                dump_fields: dict = {}
+                chunk_index_of: dict[int, int] | None = None
+                if dump_ranks > 0:
+                    # 케이스당 임베딩 호출은 기존과 같은 1회이며 retrieve에 그대로 넘겨 재사용합니다.
+                    emb = await retriever._get_query_embedding(case.question)
+                    chunks = await retriever.retrieve(
+                        case.question, workspace_id, db, retrieve_k, access=access, query_embedding=emb
+                    )
+                else:
+                    chunks = await retriever.retrieve(
+                        case.question, workspace_id, db, retrieve_k, access=access
+                    )
+                if dump_ranks > 0:
+                    dump_fields, chunk_index_of = _dump_rank_fields(
+                        case, emb, chunks, access, db, workspace_id, retrieve_k, dump_ranks, id_to_key
+                    )
+                retrieved = to_items(case, chunks, chunk_index_of)
                 rerank_fields: dict = {}
                 if rerank:
                     if rerank_interval > 0 and records:
@@ -182,7 +208,7 @@ async def _collect_records(
                         await asyncio.sleep(15 * (2**attempt))
                         rr = await reranker.rerank(case.question, chunks, top_k=top_k)
                     rerank_fields = {
-                        "reranked": to_items(case, rr.chunks),
+                        "reranked": to_items(case, rr.chunks, chunk_index_of),
                         "rerank_stage": rr.stage,
                         "rerank_latency_ms": rr.latency_ms,
                     }
@@ -212,6 +238,7 @@ async def _collect_records(
                         "chunk_context": bool(get_settings().chunk_context_enabled),
                         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
                         **rerank_fields,
+                        **dump_fields,
                     }
                 )
             return records
@@ -219,6 +246,76 @@ async def _collect_records(
             db.close()
             get_settings.cache_clear()
             get_vector_store.cache_clear()
+
+
+def _dump_rank_fields(
+    case,
+    query_embedding: list[float],
+    chunks,
+    access,
+    db,
+    workspace_id: str,
+    retrieve_k: int,
+    depth: int,
+    id_to_key: dict[str, str],
+) -> tuple[dict, dict[int, int]]:
+    """접근 제어 필터 이전의 벡터·BM25 후보 순위 목록(depth건)과 레코드에 더할 추가 필드를 만듭니다.
+
+    반환: (레코드에 병합할 필드, 검색된 청크의 chunk_id -> chunk_index).
+    청크 원문은 저장하지 않고 substring_hits만 기록합니다. 벡터 검색은 retrieve와 같은 임베딩을 사용합니다.
+    """
+    from sqlalchemy import select
+
+    from app.core.rag import retriever
+    from app.db.models import DocumentChunk
+    from app.db.vector_store import get_vector_store
+
+    vector_raw = get_vector_store().search(query_embedding, workspace_id=workspace_id, top_k=depth)
+    bm25_raw = retriever._search_bm25_sync(case.question, workspace_id, db, depth)
+
+    candidate_ids = {r["chunk_id"] for r in vector_raw} | {r.chunk_id for r in bm25_raw}
+    restricted = access is not None and not access.is_unrestricted
+    allowed_ids = retriever._allowed_chunk_ids(candidate_ids, access, db) if restricted else candidate_ids
+
+    wanted = candidate_ids | {c.chunk_id for c in chunks}
+    rows = (
+        {
+            row.id: row
+            for row in db.execute(
+                select(
+                    DocumentChunk.id,
+                    DocumentChunk.source_id,
+                    DocumentChunk.content,
+                    DocumentChunk.chunk_metadata,
+                ).where(DocumentChunk.id.in_(wanted))
+            ).all()
+        }
+        if wanted
+        else {}
+    )
+
+    def chunk_index(chunk_id: int) -> int:
+        index = (rows[chunk_id].chunk_metadata or {}).get("chunk_index")
+        if index is None:
+            raise RuntimeError(f"chunk_metadata에 chunk_index가 없습니다: chunk_id={chunk_id}")
+        return int(index)
+
+    def ranked_item(chunk_id: int) -> dict:
+        row = rows[chunk_id]
+        return {
+            "doc_key": id_to_key.get(str(row.source_id), f"unknown:{row.source_id}"),
+            "chunk_index": chunk_index(chunk_id),
+            "allowed": chunk_id in allowed_ids,
+            "substring_hits": substring_hits_for_chunk(row.content, case.expected_substrings),
+        }
+
+    fields = {
+        "retrieve_k": retrieve_k,
+        "acl_restricted": restricted,
+        "vector_ranked": [{**ranked_item(r["chunk_id"]), "score": r["score"]} for r in vector_raw],
+        "bm25_ranked": [{**ranked_item(r.chunk_id), "rank": r.bm25_rank} for r in bm25_raw],
+    }
+    return fields, {c.chunk_id: chunk_index(c.chunk_id) for c in chunks}
 
 
 def _seeding_stats(db, workspace_id: str, metrics_dir: Path) -> dict:
@@ -363,12 +460,47 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="--rerank 시 429(요청 제한)로 fallback한 케이스를 백오프 후 다시 시도하는 최대 횟수 (기본 0).",
     )
+    parser.add_argument(
+        "--dump-ranks",
+        type=int,
+        nargs="?",
+        const=60,
+        default=0,
+        help="--live 시 벡터·BM25 후보 순위 목록을 접근 제어 필터 이전 기준으로 N건까지 저장 (값 없이 쓰면 60).",
+    )
+    parser.add_argument(
+        "--pool-sim",
+        action="store_true",
+        help="--from-cache 시 순위 목록(--dump-ranks 캐시)으로 후보 풀·병합 변형을 오프라인 모의합니다.",
+    )
+    parser.add_argument(
+        "--include-holdout",
+        action="store_true",
+        help="--pool-sim 시 holdout 케이스도 집계에 포함합니다(기본은 tune/split 없음만).",
+    )
     args = parser.parse_args(argv)
 
     if args.live and args.from_cache:
         parser.error("--live와 --from-cache는 동시에 지정할 수 없습니다.")
     if args.rerank and not args.live:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
+    if args.pool_sim and not args.from_cache:
+        parser.error("--pool-sim은 --from-cache와 함께만 사용할 수 있습니다.")
+    if args.include_holdout and not args.pool_sim:
+        parser.error("--include-holdout은 --pool-sim과 함께만 사용할 수 있습니다.")
+    if args.dump_ranks and not args.live:
+        parser.error("--dump-ranks는 --live와 함께만 사용할 수 있습니다.")
+    if args.dump_ranks < 0:
+        parser.error("--dump-ranks는 0 이상이어야 합니다.")
+    if args.dump_ranks:
+        from app.config import get_settings
+
+        retrieve_k = max(args.top_k, get_settings().rerank_candidates) if args.rerank else args.top_k
+        if args.dump_ranks < retrieve_k * 6:
+            parser.error(
+                f"--dump-ranks는 retrieve_k x 6 = {retrieve_k * 6} 이상이어야 합니다 "
+                "(접근 제어 재조회가 후보 풀을 retrieve_k x 6까지 늘리기 때문)."
+            )
 
     if args.preserve_report:
         report = preserve_report(load_manifest(args.manifest), load_cases(args.cases), args.force_doc_type)
@@ -377,15 +509,37 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.from_cache:
         meta_file = _meta_path(args.from_cache)
-        if meta_file.exists():
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else None
+        cached = load_cache(args.from_cache)
+        if args.pool_sim and not any("vector_ranked" in r for r in cached):
+            print(
+                "이 캐시에는 벡터·BM25 순위 목록이 없습니다. --live --dump-ranks로 다시 수집하세요.",
+                file=sys.stderr,
+            )
+            return 2
+        if meta is not None:
             seeding = meta.get("seeding") or {}
             print(
                 f"실행 조건: doc_type_mode={meta.get('doc_type_mode')}, "
                 f"청크 수={seeding.get('chunks_by_source_type')}, "
                 f"임베딩 토큰={seeding.get('embedding_provider_tokens')}\n"
             )
-        print(_render_report(load_cache(args.from_cache), args.top_k))
+        if args.pool_sim:
+            from scripts.eval.rag_pool_sim import record_depth, render_pool_sim_markdown
+
+            depth = (meta or {}).get("dump_ranks") or max(
+                (record_depth(r) for r in cached if "vector_ranked" in r), default=0
+            )
+            print(
+                render_pool_sim_markdown(
+                    cached,
+                    depth=depth,
+                    corpus_chunks=(meta or {}).get("corpus_chunks"),
+                    include_holdout=args.include_holdout,
+                )
+            )
+            return 0
+        print(_render_report(cached, args.top_k))
         return 0
 
     if args.live:
@@ -395,6 +549,15 @@ def main(argv: list[str] | None = None) -> int:
             if not get_settings().rerank_enabled:
                 print(
                     "--rerank는 RERANK_ENABLED=true 설정이 필요합니다(settings.rerank_enabled가 꺼져 있음).",
+                    file=sys.stderr,
+                )
+                return 1
+        if args.dump_ranks:
+            from app.config import get_settings
+
+            if not get_settings().bm25_enabled:
+                print(
+                    "--dump-ranks는 하이브리드 검색 경로만 기록하므로 BM25_ENABLED=true 설정이 필요합니다.",
                     file=sys.stderr,
                 )
                 return 1
@@ -417,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
                 rerank_retries=args.rerank_retries,
                 force_doc_type=args.force_doc_type,
                 seeding_stats=seeding_stats,
+                dump_ranks=args.dump_ranks,
             )
         )
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -436,6 +600,11 @@ def main(argv: list[str] | None = None) -> int:
                 "embedding_provider_tokens": seeding_stats.get("embedding_provider_tokens"),
             },
         }
+        if args.dump_ranks:
+            by_type = seeding_stats.get("chunks_by_source_type")
+            meta["dump_ranks"] = args.dump_ranks
+            meta["retrieve_k"] = retrieve_k
+            meta["corpus_chunks"] = sum(by_type.values()) if by_type else None
         _meta_path(out_path).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"수집 완료: {len(records)}건 -> {out_path}\n")
         print(_render_report(records, args.top_k))

@@ -265,3 +265,280 @@ def test_collect_records_rerank_structure(monkeypatch):
             assert record["rerank_stage"] == "skipped_few"
             assert reranked == retrieved[:_TOP_K]
     assert applied > 0 and calls["n"] == applied
+
+
+# ---------------------------------------------------------------------------
+# --dump-ranks (벡터/BM25 후보 순위 목록 저장)
+# ---------------------------------------------------------------------------
+
+_DUMP_DEPTH = 60
+_DUMP_KEYS = {"retrieve_k", "acl_restricted", "vector_ranked", "bm25_ranked"}
+
+
+@pytest.fixture
+def dump_records(monkeypatch):
+    import asyncio
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    return asyncio.run(rag_eval._collect_records(None, _TOP_K, dump_ranks=_DUMP_DEPTH))
+
+
+def test_dump_ranks_structure(dump_records):
+    assert len(dump_records) == _N_CASES
+    common = {"doc_key", "chunk_index", "allowed", "substring_hits"}
+    for record in dump_records:
+        assert _REQUIRED_KEYS <= record.keys() and _DUMP_KEYS <= record.keys()
+        assert record["retrieve_k"] == _TOP_K
+        assert isinstance(record["acl_restricted"], bool)
+        vector, bm25 = record["vector_ranked"], record["bm25_ranked"]
+        assert vector and len(vector) <= _DUMP_DEPTH and len(bm25) <= _DUMP_DEPTH
+        assert all(set(i) == common | {"score"} for i in vector)
+        assert all(set(i) == common | {"rank"} for i in bm25)
+        scores = [i["score"] for i in vector]
+        assert scores == sorted(scores, reverse=True)
+        ranks = [i["rank"] for i in bm25]
+        assert all(a < b for a, b in zip(ranks, ranks[1:])) and all(0 <= r < _DUMP_DEPTH for r in ranks)
+        assert all(isinstance(r["chunk_index"], int) for r in record["retrieved"])
+        for items in (vector, bm25):
+            pairs = [(i["doc_key"], i["chunk_index"]) for i in items]
+            assert len(pairs) == len(set(pairs)), record["id"]
+            assert all(isinstance(i["allowed"], bool) for i in items)
+            assert all(not i["doc_key"].startswith("unknown:") for i in items)
+
+
+def test_dump_ranks_does_not_change_retrieval(records, dump_records):
+    def view(record):
+        return [(r["doc_key"], r["rank"], r["substring_hits"]) for r in record["retrieved"]]
+
+    assert [r["id"] for r in records] == [r["id"] for r in dump_records]
+    for normal, dumped in zip(records, dump_records):
+        assert view(normal) == view(dumped), normal["id"]
+
+
+def test_dump_ranks_access_flags(dump_records):
+    restricted_seen = 0
+    disallowed_seen = 0
+    for record in dump_records:
+        items = record["vector_ranked"] + record["bm25_ranked"]
+        if not record["acl_restricted"]:
+            assert all(i["allowed"] for i in items), record["id"]
+            continue
+        restricted_seen += 1
+        disallowed = {(i["doc_key"], i["chunk_index"]) for i in items if not i["allowed"]}
+        disallowed_seen += bool(disallowed)
+        for r in record["retrieved"]:
+            assert (r["doc_key"], r["chunk_index"]) not in disallowed, record["id"]
+    assert restricted_seen > 0
+    assert disallowed_seen > 0
+
+
+def test_dump_ranks_substring_hits_agree_with_retrieved(dump_records):
+    compared = 0
+    for record in dump_records:
+        by_pair = {(r["doc_key"], r["chunk_index"]): r["substring_hits"] for r in record["retrieved"]}
+        for item in record["vector_ranked"] + record["bm25_ranked"]:
+            pair = (item["doc_key"], item["chunk_index"])
+            if pair in by_pair:
+                assert item["substring_hits"] == by_pair[pair], record["id"]
+                compared += 1
+    assert compared > 0
+
+
+def test_no_dump_has_no_new_keys(records):
+    for record in records:
+        assert not (_DUMP_KEYS & record.keys())
+        assert all("chunk_index" not in r for r in record["retrieved"])
+
+
+def test_dump_ranks_requires_live(capsys):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--dump-ranks"])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--dump-ranks", "60"])
+
+
+def test_dump_ranks_depth_below_minimum(monkeypatch, tmp_path):
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--dump-ranks", "20", "--out", str(tmp_path / "x.jsonl")])
+
+
+def test_main_live_dump_ranks_meta_and_from_cache(monkeypatch, tmp_path, capsys):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag-dump.jsonl"
+
+    assert rag_eval.main(["--live", "--dump-ranks", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["dump_ranks"] == 60 and meta["retrieve_k"] == _TOP_K
+    assert isinstance(meta["corpus_chunks"], int) and meta["corpus_chunks"] > 0
+    capsys.readouterr()
+
+    # 덤프 캐시도 일반 리포트와 같은 결과를 출력해야 합니다(추가 필드는 무시).
+    dumped = rag_eval.load_cache(out)
+    assert all(_DUMP_KEYS <= r.keys() for r in dumped)
+    stripped = [
+        {k: v for k, v in r.items() if k not in _DUMP_KEYS}
+        | {"retrieved": [{k: v for k, v in i.items() if k != "chunk_index"} for i in r["retrieved"]]}
+        for r in dumped
+    ]
+    plain = tmp_path / "rag-plain.jsonl"
+    rag_eval.save_cache(plain, stripped)
+    plain_meta = rag_eval._meta_path(plain)
+    plain_meta.write_text(rag_eval._meta_path(out).read_text(encoding="utf-8"), encoding="utf-8")
+
+    assert rag_eval.main(["--from-cache", str(out)]) == 0
+    dump_text = capsys.readouterr().out
+    assert rag_eval.main(["--from-cache", str(plain)]) == 0
+    assert capsys.readouterr().out == dump_text
+
+
+def test_main_live_without_dump_meta_has_no_dump_keys(monkeypatch, tmp_path):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag.jsonl"
+    assert rag_eval.main(["--live", "--limit", "3", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert not ({"dump_ranks", "retrieve_k", "corpus_chunks"} & meta.keys())
+
+
+def test_main_dump_ranks_requires_bm25(monkeypatch, tmp_path, capsys):
+    _patch_embed(monkeypatch, _exploding_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    monkeypatch.setenv("BM25_ENABLED", "false")
+    get_settings.cache_clear()
+    out = tmp_path / "x.jsonl"
+    assert rag_eval.main(["--live", "--dump-ranks", "--out", str(out)]) == 1
+    assert "BM25_ENABLED" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_dump_ranks_rerank_structure(monkeypatch):
+    import asyncio
+
+    from app.core.llm.provider import LLMUsage
+    from app.core.rag import reranker
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+
+    async def fake_call(model, messages, system, **kwargs):
+        return json.dumps({"ranking": list(range(10, 0, -1))}), LLMUsage(model, 1, 1)
+
+    monkeypatch.setattr(reranker, "call_with_model", fake_call)
+    records = asyncio.run(rag_eval._collect_records(None, _TOP_K, rerank=True, dump_ranks=60))
+
+    assert len(records) == _N_CASES
+    for record in records:
+        assert record["retrieve_k"] == 10
+        assert _DUMP_KEYS <= record.keys()
+        assert all(isinstance(r["chunk_index"], int) for r in record["retrieved"])
+        assert all(isinstance(r["chunk_index"], int) for r in record["reranked"])
+
+
+# ---------------------------------------------------------------------------
+# --pool-sim (오프라인 풀·병합 모의)
+# ---------------------------------------------------------------------------
+
+
+def test_pool_sim_consistency_with_retrieve(dump_records):
+    from scripts.eval import rag_pool_sim
+
+    assert rag_pool_sim.consistency(dump_records) == []
+    # 접근 제한 케이스가 검증 대상에 포함됐는지 확인한다. 기본 40건 셋은 청크가 적어 첫 풀이 차지 않으므로
+    # 재조회 경로는 이 셋에서 실행되지 않으며, 그 경로는 tests/test_rag_pool_sim.py의 합성 케이스가 검증한다.
+    assert any(r["acl_restricted"] for r in dump_records)
+
+
+def test_pool_sim_consistency_with_rerank_dump(monkeypatch):
+    import asyncio
+
+    from app.core.llm.provider import LLMUsage
+    from app.core.rag import reranker
+    from scripts.eval import rag_pool_sim
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+
+    async def fake_call(model, messages, system, **kwargs):
+        return json.dumps({"ranking": list(range(10, 0, -1))}), LLMUsage(model, 1, 1)
+
+    monkeypatch.setattr(reranker, "call_with_model", fake_call)
+    records = asyncio.run(rag_eval._collect_records(None, _TOP_K, rerank=True, dump_ranks=60))
+    assert all(r["retrieve_k"] == 10 for r in records)
+    assert rag_pool_sim.consistency(records) == []
+
+
+def test_pool_sim_flag_validation(tmp_path):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--pool-sim"])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--include-holdout", "--from-cache", str(tmp_path / "x.jsonl")])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--pool-sim"])
+
+
+def test_pool_sim_plain_cache_returns_2(records, tmp_path, capsys):
+    path = tmp_path / "plain.jsonl"
+    rag_eval.save_cache(path, records)
+    assert rag_eval.main(["--from-cache", str(path), "--pool-sim"]) == 2
+    captured = capsys.readouterr()
+    assert "--dump-ranks" in captured.err and captured.out == ""
+
+
+def test_pool_sim_on_dump_cache(dump_records, tmp_path, capsys):
+    path = tmp_path / "dump.jsonl"
+    rag_eval.save_cache(path, dump_records)
+    assert rag_eval.main(["--from-cache", str(path), "--pool-sim"]) == 0
+    out = capsys.readouterr().out
+    assert f"일치 검사: {_N_CASES}건 중 불일치 0건" in out
+    assert "| current |" in out
+    # 메타가 없으면 가장 긴 목록 길이로 깊이를 추정한다
+    assert "기록 깊이 60" in out
+
+
+def test_pool_sim_matches_retrieve_on_acl_refetch(monkeypatch, tmp_path):
+    """접근 제한 재조회(풀 2배)가 실제로 일어나는 조건에서도 모의 결과가 retrieve와 같아야 한다.
+
+    기본 40건 셋은 재조회를 타지 않으므로, 앞의 3건만 남기고 나머지 문서를 restricted로 바꾼 manifest를 쓴다.
+    """
+    import asyncio
+
+    from scripts.eval import rag_pool_sim as sim
+    from scripts.eval.rag_docset import DEFAULT_CASES, DEFAULT_MANIFEST
+
+    docs = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+    for i, doc in enumerate(docs):
+        doc["file"] = str(DEFAULT_MANIFEST.parent / doc["file"])
+        if i >= 3:
+            doc["sensitivity_level"] = "restricted"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(docs, ensure_ascii=False), encoding="utf-8")
+
+    lines = []
+    for line in DEFAULT_CASES.read_text(encoding="utf-8").splitlines()[:12]:
+        case = json.loads(line)
+        case["access"] = {"accessible_task_ids": None, "can_view_restricted": False}
+        lines.append(json.dumps(case, ensure_ascii=False))
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    records = asyncio.run(
+        rag_eval._collect_records(None, _TOP_K, manifest_path=manifest, cases_path=cases, dump_ranks=_DUMP_DEPTH)
+    )
+
+    def pairs(items):
+        return [(i["doc_key"], i["chunk_index"]) for i in items]
+
+    refetched = changed = 0
+    for record in records:
+        vector, bm25 = record["vector_ranked"], record["bm25_ranked"]
+        pool = _TOP_K * 3
+        first = sim.fuse(vector, bm25, pool=pool, top_k=_TOP_K)
+        page_full = len(vector[:pool]) >= pool or sum(1 for i in bm25 if i["rank"] < pool) >= pool
+        if record["acl_restricted"] and len(first) < _TOP_K and page_full:
+            refetched += 1
+            changed += pairs(first) != pairs(sim.fuse(vector, bm25, pool=pool * 2, top_k=_TOP_K))
+    assert refetched > 0 and changed > 0
+    assert sim.consistency(records) == []
