@@ -6,7 +6,6 @@
 
 import csv
 import json
-import shutil
 from collections import Counter
 from pathlib import Path
 
@@ -838,8 +837,14 @@ def test_review_csv_in_other_encoding_is_reported(tmp_path, capsys):
 
 
 def test_apply_review_on_real_dataset_copy(pipeline, seeds, tmp_path, capsys):
+    # 실제 데이터셋에는 반영된 증강 케이스가 있으므로 씨앗 줄만 원문 그대로 떼어 사본을 만든다.
     cases_copy = tmp_path / "cases.jsonl"
-    shutil.copyfile(STRUCT_CASES, cases_copy)
+    seed_lines = [
+        line
+        for line in Path(STRUCT_CASES).read_text(encoding="utf-8").splitlines(keepends=True)
+        if json.loads(line)["origin"] == "seed"
+    ]
+    cases_copy.write_text("".join(seed_lines), encoding="utf-8")
     original = cases_copy.read_bytes()
     review = tmp_path / "review.csv"
     code, _, err = run(

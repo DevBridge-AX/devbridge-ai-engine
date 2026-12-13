@@ -31,6 +31,7 @@ from scripts.eval.rag_docset import (
     resolve_commits,
     source_texts,
     validate_substrings,
+    dataset_sha256,
 )
 
 _DIM = 128
@@ -502,6 +503,25 @@ def test_offline_smoke_on_real_dataset(monkeypatch, isolated_env, entries, cases
 # ---------------------------------------------------------------------------
 # 증강(paraphrase) 케이스 불변식 (증강이 0건이어도 통과)
 # ---------------------------------------------------------------------------
+
+
+# 동결한 데이터셋(2026-12-14). 문서, 커밋, 케이스 중 하나라도 바뀌면 값이 달라진다.
+# 바꿔야 한다면 그 전에 잰 기준선과는 비교할 수 없게 되므로 기준선부터 다시 잰다(docs/rag-eval.md의 "데이터셋 동결").
+_FROZEN_SHA256 = "1b08ea634f4ed814031c1d6bd190727a56096edd536bd65f2ac70c587b3909db"
+
+
+def test_dataset_frozen(cases, seeds):
+    paraphrases = [c for c in cases if c.origin == "paraphrase"]
+    assert len(cases) == 216 and len(paraphrases) == 144
+    per_seed = Counter(c.seed_id for c in paraphrases)
+    assert set(per_seed) == {s.id for s in seeds} and set(per_seed.values()) == {2}
+    assert Counter(c.note.split("; ")[0] for c in paraphrases) == {
+        "paraphrase: colloquial": 48,
+        "paraphrase: keyword": 48,
+        "paraphrase: synonym": 48,
+    }
+    assert Counter(c.split for c in cases) == {"tune": 147, "holdout": 69}
+    assert dataset_sha256(STRUCT_MANIFEST, STRUCT_CASES) == _FROZEN_SHA256
 
 
 def test_paraphrase_invariants(cases, seeds):
