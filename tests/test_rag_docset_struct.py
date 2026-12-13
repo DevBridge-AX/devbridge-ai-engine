@@ -19,6 +19,7 @@ from app.core.embeddings.embedder import EmbedResult
 from app.db.vector_store import get_vector_store
 from app.pipelines.git_ingestion import _build_commit_text
 from scripts.eval import rag_eval
+from scripts.eval.rag_augment_filters import check_candidate, styles_for
 from scripts.eval.rag_docset import (
     DEFAULT_MANIFEST,
     STRUCT_CASES,
@@ -43,7 +44,7 @@ _EXPECTED_DISTRIBUTION = {
     "git_commit": (11, 5),
     "plain_text": (4, 2),
 }
-_N_CASES = 72
+_N_SEEDS = 72
 # 긴 문서 보강(xlong) 씨앗: 문서당 4건(섹션 2, 표 1, 코드 1)
 _XLONG_PER_DOC = {"long_doc_section": 2, "table_lookup": 1, "code_block": 1}
 
@@ -56,6 +57,11 @@ def entries():
 @pytest.fixture(scope="module")
 def cases():
     return load_cases(STRUCT_CASES)
+
+
+@pytest.fixture(scope="module")
+def seeds(cases):
+    return [c for c in cases if c.origin == "seed"]
 
 
 @pytest.fixture(scope="module")
@@ -254,14 +260,17 @@ def test_commits(entries, commits):
 # ---------------------------------------------------------------------------
 
 
-def test_cases_ids_and_origin(cases):
-    assert len(cases) == _N_CASES
-    assert [c.id for c in cases] == [f"s{i:03d}" for i in range(1, _N_CASES + 1)]
-    assert all(c.origin == "seed" and c.seed_id is None for c in cases)
+def test_cases_ids_and_origin(cases, seeds):
+    assert len(seeds) == _N_SEEDS
+    assert [c.id for c in seeds] == [f"s{i:03d}" for i in range(1, _N_SEEDS + 1)]
+    assert all(c.seed_id is None for c in seeds)
+    # 씨앗이 파일 앞 72건이고, 증강 케이스는 그 뒤에만 붙는다.
+    assert cases[:_N_SEEDS] == seeds
+    assert all(c.origin == "paraphrase" for c in cases[_N_SEEDS:])
 
 
-def test_cases_distribution(cases):
-    counts = Counter((c.category, c.split) for c in cases)
+def test_cases_distribution(seeds):
+    counts = Counter((c.category, c.split) for c in seeds)
     expected = {
         (cat, split): n
         for cat, (tune, holdout) in _EXPECTED_DISTRIBUTION.items()
@@ -299,9 +308,9 @@ def test_question_does_not_contain_answer(cases):
             assert normalize_ws(sub) not in question, c.id
 
 
-def test_late_commit_substrings_and_forbidden(cases, texts):
+def test_late_commit_substrings_and_forbidden(seeds, texts):
     late = 0
-    for c in cases:
+    for c in seeds:
         if c.category != "git_commit":
             continue
         text = normalize_ws(texts[c.expected_doc_keys[0]])
@@ -309,7 +318,7 @@ def test_late_commit_substrings_and_forbidden(cases, texts):
             if text.find(normalize_ws(sub)) >= 800:
                 late += 1
     assert late >= 8
-    assert sum(1 for c in cases if c.forbidden_doc_keys) >= 9
+    assert sum(1 for c in seeds if c.forbidden_doc_keys) >= 9
 
 
 # ---------------------------------------------------------------------------
@@ -329,9 +338,9 @@ def _answer_positions(case, text):
     return positions
 
 
-def test_xlong_cases_distribution(cases, entries):
-    xlong = _xlong_cases(cases, entries)
-    assert [c.id for c in xlong] == [f"s{i:03d}" for i in range(61, _N_CASES + 1)]
+def test_xlong_cases_distribution(seeds, entries):
+    xlong = _xlong_cases(seeds, entries)
+    assert [c.id for c in xlong] == [f"s{i:03d}" for i in range(61, _N_SEEDS + 1)]
     by_doc: dict[str, list] = {}
     for c in xlong:
         assert len(c.expected_doc_keys) == 1, c.id
@@ -342,11 +351,11 @@ def test_xlong_cases_distribution(cases, entries):
         assert {c.split for c in group} == {"tune", "holdout"}, key
 
 
-def test_xlong_answer_positions(cases, entries, texts):
+def test_xlong_answer_positions(seeds, entries, texts):
     """문서마다 뒤 1/3에 1건 이상, 전체 12건 중 앞 1/3은 3건 이하, 같은 문서의 정답끼리 1,500자 이상."""
     front = 0
     by_doc: dict[str, list[tuple[str, int]]] = {}
-    for c in _xlong_cases(cases, entries):
+    for c in _xlong_cases(seeds, entries):
         key = c.expected_doc_keys[0]
         first = _answer_positions(c, texts[key])[0]
         front += first < len(texts[key]) / 3
@@ -358,14 +367,14 @@ def test_xlong_answer_positions(cases, entries, texts):
         assert all(b - a >= 1500 for a, b in zip(ordered, ordered[1:])), (key, ordered)
 
 
-def test_xlong_section_answers(cases, entries, texts):
+def test_xlong_section_answers(seeds, entries, texts):
     """섹션 질문: 정답은 상위 H2 제목에서 1,600자 이상 뒤에 있고, 형제 섹션에 숫자만 다른 같은 문장이 있다.
 
     1,600자는 청크 크기(1,500자)보다 커서 제목 줄과 정답이 한 청크에 함께 들어갈 수 없는 거리다.
     질문에는 정답의 숫자가 없어야 한다(상위 제목에 있는 숫자는 제외).
     """
     n = 0
-    for c in _xlong_cases(cases, entries):
+    for c in _xlong_cases(seeds, entries):
         if c.category != "long_doc_section":
             continue
         n += 1
@@ -382,9 +391,9 @@ def test_xlong_section_answers(cases, entries, texts):
     assert n == 6
 
 
-def test_xlong_table_lookup_rows(cases, entries, texts):
+def test_xlong_table_lookup_rows(seeds, entries, texts):
     """30행 이상 표의 20번째 행 이후를 묻는다."""
-    for c in _xlong_cases(cases, entries):
+    for c in _xlong_cases(seeds, entries):
         if c.category != "table_lookup":
             continue
         text = texts[c.expected_doc_keys[0]]
@@ -397,9 +406,9 @@ def test_xlong_table_lookup_rows(cases, entries, texts):
             assert row > 20, (c.id, row)
 
 
-def test_xlong_substrings_occur_once(cases, entries, texts):
+def test_xlong_substrings_occur_once(seeds, entries, texts):
     """형제 섹션끼리 값이 같으면 어느 섹션의 청크든 정답이 되므로, 정답 문구는 문서 안에서 한 번만 나온다."""
-    for c in _xlong_cases(cases, entries):
+    for c in _xlong_cases(seeds, entries):
         text = normalize_ws(texts[c.expected_doc_keys[0]])
         for sub in c.expected_substrings:
             assert text.count(normalize_ws(sub)) == 1, (c.id, sub[:40])
@@ -414,8 +423,8 @@ def test_xlong_substrings_occur_once(cases, entries, texts):
 def test_preserve_report_on_real_dataset(entries, cases, force, mode):
     report = preserve_report(entries, cases, force_doc_type=force)
     assert report["doc_type_mode"] == mode
-    assert len(report["cases"]) == _N_CASES
-    assert report["overall"]["n_cases"] == _N_CASES
+    assert len(report["cases"]) == len(cases)
+    assert report["overall"]["n_cases"] == len(cases)
     assert set(report["chunk_counts"]["by_source_kind"]) == {"document", "git_commit"}
     groups = [report["overall"], *report["categories"].values(), *report["splits"].values()]
     for g in groups:
@@ -468,19 +477,60 @@ def test_offline_smoke_on_real_dataset(monkeypatch, isolated_env, entries, cases
 
     records = asyncio.run(rag_eval._collect_records(None, _TOP_K, STRUCT_MANIFEST, STRUCT_CASES))
 
-    assert len(records) == _N_CASES
+    assert len(records) == len(cases)
     manifest_keys = {e.doc_key for e in entries}
     keys = {i["doc_key"] for r in records for i in r["retrieved"]}
     assert not any(k.startswith("unknown:") for k in keys)
     assert keys <= manifest_keys
     assert any(r["category"] == "git_commit" for r in records)
-    assert sum(1 for r in records if r["category"] == "git_commit") == 16
+    assert sum(1 for r in records if r["category"] == "git_commit") == sum(
+        1 for c in cases if c.category == "git_commit"
+    )
 
     metrics = rag_eval.compute_metrics(records, k=_TOP_K)
     assert {"tune", "holdout"} <= metrics["splits"].keys()
     assert "seed" in metrics["origins"]
-    assert metrics["overall"]["n_chunk_recall_scored"] == _N_CASES
-    assert metrics["doc_groups"]["xlong"]["n"] == 12
+    if len(cases) > _N_SEEDS:
+        assert "paraphrase" in metrics["origins"]
+    assert metrics["overall"]["n_chunk_recall_scored"] == sum(1 for c in cases if c.expected_substrings)
+    assert metrics["doc_groups"]["xlong"]["n"] == len(_xlong_cases(cases, entries))
     assert all(r["doc_group"] in {"long", "mid", "txt", "git", "xlong"} for r in records)
     assert all(r["doc_group"] == "git" for r in records if r["category"] == "git_commit")
     assert "doc_groups" in rag_eval.compute_metrics(records, k=_TOP_K)
+
+
+# ---------------------------------------------------------------------------
+# 증강(paraphrase) 케이스 불변식 (증강이 0건이어도 통과)
+# ---------------------------------------------------------------------------
+
+
+def test_paraphrase_invariants(cases, seeds):
+    seed_by_id = {s.id: s for s in seeds}
+    seed_index = {s.id: i for i, s in enumerate(seeds)}
+    paraphrases = [c for c in cases if c.origin == "paraphrase"]
+    by_seed: dict[str, list] = {}
+    for c in paraphrases:
+        match = re.fullmatch(r"(s\d{3})-p([12])", c.id)
+        assert match, c.id
+        assert c.seed_id == match.group(1) and c.seed_id in seed_by_id, c.id
+        by_seed.setdefault(c.seed_id, []).append((int(match.group(2)), c))
+
+    for seed_id, items in by_seed.items():
+        numbers = [n for n, _ in items]
+        assert len(numbers) <= 2 and len(set(numbers)) == len(numbers), seed_id
+        seed = seed_by_id[seed_id]
+        for number, c in items:
+            assert c.category == seed.category, c.id
+            assert c.split == seed.split, c.id
+            assert c.expected_doc_keys == seed.expected_doc_keys, c.id
+            assert c.forbidden_doc_keys == seed.forbidden_doc_keys, c.id
+            assert c.expected_substrings == seed.expected_substrings, c.id
+            assert c.access == seed.access, c.id
+            match = re.fullmatch(r"paraphrase: (\w+)(?:; edited)?", c.note)
+            assert match, (c.id, c.note)
+            assert match.group(1) == styles_for(seed_index[seed_id])[number - 1], c.id
+            others = [o.question for o in cases if o is not c and o.id != seed_id]
+            assert check_candidate(seed.question, c.question, seed.expected_substrings, others) == [], c.id
+
+    order = [(seed_index[c.seed_id], int(c.id[-1])) for c in paraphrases]
+    assert order == sorted(order)
