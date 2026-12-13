@@ -18,6 +18,7 @@ from scripts.eval.rag_augment import (
     SEED_REVIEW_COLUMNS,
     build_generation_prompt,
     build_precheck_prompt,
+    build_seed_review_rows,
     main,
     read_csv,
     section_path,
@@ -28,6 +29,9 @@ from scripts.eval.rag_docset import (
     STRUCT_CASES,
     STRUCT_MANIFEST,
     VALID_CATEGORIES,
+    CaseAccess,
+    DocEntry,
+    RagCase,
     load_cases,
     load_manifest,
     normalize_ws,
@@ -188,9 +192,27 @@ def test_export_seed_review_real_dataset(seed_review, seeds, entries):
             assert row["section_path"] != "", seed.id
     assert sum("header-only-clue" in r["flags"] for r in rows) == 19
     two = [r for r in rows if " ‖ " in r["expected_substring"]]
-    assert len(two) == 1
-    assert two[0]["answer_context"].count("【") >= 2
-    assert two[0]["section_path"].count(" ‖ ") == 1
+    assert len(two) == sum(1 for s in seeds if len(s.expected_substrings) == 2)
+
+
+def test_seed_review_row_joins_two_substrings():
+    """정답 문구가 2개인 씨앗은 문구, 섹션 제목, 문맥을 각각 ' ‖ '로 이어 한 행에 담는다."""
+    text = "# 문서\n\n## 1. 첫 섹션\n\n첫 번째 정답 문장입니다.\n\n## 2. 둘째 섹션\n\n### 2.1 하위\n\n두 번째 정답 문장입니다.\n"
+    entry = DocEntry(
+        doc_key="doc-a", file="a.md", title="문서", document_type="SPEC", task_id=None,
+        sensitivity_level="normal", topic="t", note="",
+    )
+    seed = RagCase(
+        id="s001", category="long_doc_section", question="두 문장을 모두 묻는 질문입니다",
+        expected_doc_keys=["doc-a"], forbidden_doc_keys=[],
+        access=CaseAccess(accessible_task_ids=None, can_view_restricted=True), note="",
+        expected_substrings=["첫 번째 정답 문장입니다.", "두 번째 정답 문장입니다."], split="tune", origin="seed",
+    )
+    (row,) = build_seed_review_rows([seed], [entry], {"doc-a": text})
+    assert row["expected_substring"] == "첫 번째 정답 문장입니다. ‖ 두 번째 정답 문장입니다."
+    assert row["section_path"] == "1. 첫 섹션 ‖ 2. 둘째 섹션 > 2.1 하위"
+    assert row["answer_context"].count("【") == 2 and row["answer_context"].count(" ‖ ") == 1
+    assert row["flags"] == ""
 
 
 def _read_rows(path):
