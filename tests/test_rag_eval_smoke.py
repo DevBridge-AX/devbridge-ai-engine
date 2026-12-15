@@ -132,6 +132,40 @@ def test_collect_records_acl(records):
     assert checked == 38
 
 
+def test_no_access_filter_searches_with_full_access(records, monkeypatch):
+    import asyncio
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    off = asyncio.run(rag_eval._collect_records(None, _TOP_K, no_access_filter=True))
+    cases = {c.id: c for c in load_cases()}
+
+    assert [r["id"] for r in off] == [r["id"] for r in records]
+    assert all("access_filter" not in r for r in records)
+    for on_rec, off_rec in zip(records, off):
+        case = cases[off_rec["id"]]
+        assert off_rec["access_filter"] is False
+        # 채점 기준은 케이스 값 그대로
+        assert off_rec["forbidden_doc_keys"] == case.forbidden_doc_keys == on_rec["forbidden_doc_keys"]
+        if case.access.accessible_task_ids is None and case.access.can_view_restricted:
+            assert off_rec["retrieved"] == on_rec["retrieved"], case.id
+    leak = {name: rag_eval.compute_metrics(rs, k=_TOP_K)["overall"]["leak_count"] for name, rs in
+            (("on", records), ("off", off))}
+    assert leak["on"] == 0 and leak["off"] > 0
+
+
+def test_no_access_filter_cli(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--from-cache", str(tmp_path / "x.jsonl"), "--no-access-filter"])
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    for flags, expected in (([], True), (["--no-access-filter"], False)):
+        out = tmp_path / f"rag-{expected}.jsonl"
+        assert rag_eval.main(["--live", "--limit", "3", "--out", str(out), *flags]) == 0
+        meta = json.loads(out.with_name(f"{out.stem}.meta.json").read_text(encoding="utf-8"))
+        assert meta["access_filter"] is expected
+
+
 def test_substring_hit_matches_chunk_content(records):
     # 정답 문구가 없는 케이스는 어떤 청크도 substring_hit가 아니어야 하고, 문구가 있는 케이스는 필드가 그대로 기록돼야 함
     cases = {c.id: c for c in load_cases()}

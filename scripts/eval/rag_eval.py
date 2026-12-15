@@ -3,11 +3,14 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 
 - --live: manifest의 가상 문서(기본 40건)를 tmp 워크스페이스에 실 임베딩으로 시딩하고, 케이스마다
   retriever.retrieve(access=...)를 호출해 결과를 data/eval/rag-{YYYYmmdd-HHMMSS}.jsonl로 저장합니다.
-  임베딩 API만 호출합니다(문서 청크 + 질의 80건, LLM 호출 없음). RUN_LIVE_LLM=1 필요.
+  임베딩 API만 호출합니다(문서 청크 + 케이스당 질의 1건, LLM 호출 없음). RUN_LIVE_LLM=1 필요.
   --manifest / --cases 로 다른 문서 셋·케이스 파일을 지정할 수 있습니다.
 - --rerank: --live와 함께 쓰며 settings.rerank_enabled(RERANK_ENABLED=true)가 켜져 있어야 합니다.
   retrieve(top_k=max(top_k, rerank_candidates)) 후 reranker.rerank를 호출해 레코드에 retrieved(후보 전체,
   원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다. 케이스당 LLM 호출이 1회 추가됩니다.
+- --no-access-filter: --live와 함께 쓰며 모든 케이스를 전체 권한으로 검색합니다(접근 제어가 없을 때의 기준선 측정용).
+  채점은 케이스의 forbidden_doc_keys 그대로라 ACL leak 열이 "필터가 없으면 노출되는 케이스 수"가 됩니다.
+  레코드에 access_filter=false가 추가되고 메타 파일의 access_filter도 false가 됩니다.
 - --from-cache <path>: 저장된 jsonl로 지표를 집계해 markdown 표를 출력합니다(API 호출 없음).
   레코드는 정답 문서의 그룹(manifest note 접두사)을 doc_group으로 가지며, 있으면 "문서 그룹별" 표를 함께 출력합니다.
   레코드에 reranked가 있으면 기준선(retrieved)·리랭크(reranked) 표와 카테고리별 차이 표를 함께 출력합니다.
@@ -37,7 +40,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 사용법:
     RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live [--limit N] [--top-k 5]
         [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
-        [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]]
+        [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]] [--no-access-filter]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --structure-report [--verbose] [--manifest PATH] [--force-doc-type VALUE]
@@ -125,6 +128,7 @@ async def _collect_records(
     force_doc_type: str | None = None,
     seeding_stats: dict | None = None,
     dump_ranks: int = 0,
+    no_access_filter: bool = False,
 ) -> list[dict]:
     """tmp 워크스페이스를 시드하고 케이스마다 retrieve를 호출합니다. 게이트는 main의 책임입니다.
 
@@ -136,6 +140,8 @@ async def _collect_records(
     임베딩 토큰 합계(chunks_by_source_type, embedding_provider_tokens)를 채워 줍니다(레코드에는 넣지 않음).
     dump_ranks>0이면 벡터·BM25 후보 순위 목록(접근 제어 필터 이전, 각 dump_ranks건)과 retrieve_k, acl_restricted,
     retrieved/reranked 항목의 chunk_index를 레코드에 추가합니다. 0이면 기존 레코드 형태 그대로입니다.
+    no_access_filter=True면 케이스의 access 대신 전체 권한으로 검색하고 레코드에 access_filter=False를 추가합니다
+    (forbidden_doc_keys는 케이스 값 그대로 기록해 채점 기준은 바뀌지 않음).
     """
     import os
 
@@ -172,6 +178,7 @@ async def _collect_records(
             if seeding_stats is not None:
                 seeding_stats.update(_seeding_stats(db, workspace_id, metrics_dir))
             records = []
+            full_access = retriever.AccessFilter(accessible_task_ids=None, can_view_restricted=True)
             retrieve_k = max(top_k, get_settings().rerank_candidates) if rerank else top_k
 
             def to_items(case, chunks, chunk_index_of: dict[int, int] | None = None) -> list[dict]:
@@ -192,7 +199,7 @@ async def _collect_records(
                 return items
 
             for case in cases:
-                access = access_filter_for(case)
+                access = full_access if no_access_filter else access_filter_for(case)
                 dump_fields: dict = {}
                 chunk_index_of: dict[int, int] | None = None
                 if dump_ranks > 0:
@@ -250,6 +257,8 @@ async def _collect_records(
                         # 시딩 조건 기록(CHUNK_CONTEXT_ENABLED/CHUNK_CONTEXT_BM25): 파일만 봐도 조건을 알 수 있게 한다.
                         "chunk_context": bool(get_settings().chunk_context_enabled),
                         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
+                        # 필터를 끈 실행만 표시해 기본 실행의 레코드 형태를 유지한다.
+                        **({"access_filter": False} if no_access_filter else {}),
                         **rerank_fields,
                         **dump_fields,
                     }
@@ -555,6 +564,11 @@ def main(argv: list[str] | None = None) -> int:
         help="--rerank 시 429(요청 제한)로 fallback한 케이스를 백오프 후 다시 시도하는 최대 횟수 (기본 0).",
     )
     parser.add_argument(
+        "--no-access-filter",
+        action="store_true",
+        help="--live 시 모든 케이스를 전체 권한으로 검색합니다(채점은 케이스의 forbidden_doc_keys 그대로).",
+    )
+    parser.add_argument(
         "--dump-ranks",
         type=int,
         nargs="?",
@@ -608,6 +622,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--live와 --from-cache는 동시에 지정할 수 없습니다.")
     if args.rerank and not args.live:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
+    if args.no_access_filter and not args.live:
+        parser.error("--no-access-filter는 --live와 함께만 사용할 수 있습니다.")
     if args.pool_sim and not args.from_cache:
         parser.error("--pool-sim은 --from-cache와 함께만 사용할 수 있습니다.")
     if args.include_holdout and not (args.pool_sim or args.bm25_only):
@@ -713,6 +729,7 @@ def main(argv: list[str] | None = None) -> int:
                 force_doc_type=args.force_doc_type,
                 seeding_stats=seeding_stats,
                 dump_ranks=args.dump_ranks,
+                no_access_filter=args.no_access_filter,
             )
         )
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -727,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             **_chunk_settings_meta(),
             "top_k": args.top_k,
             "rerank": bool(args.rerank),
+            "access_filter": not args.no_access_filter,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "seeding": {
                 "chunks_by_source_type": seeding_stats.get("chunks_by_source_type"),
