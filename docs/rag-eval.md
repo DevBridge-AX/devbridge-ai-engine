@@ -48,15 +48,15 @@ distractor 쌍이다. 기존 `tests/live/fixtures/corpus`와 주제가 겹치지
 
 ## 케이스 카테고리
 
-위치: `scripts/eval/datasets/rag_cases.jsonl` (80건. 1회차 r001~r030 + 2회차 r031~r080)
+위치: `scripts/eval/datasets/rag_cases.jsonl` (102건. 1회차 r001~r030 + 2회차 r031~r080 + 접근 제어 확장 r081~r102)
 
-| category | 건수 (1회차 → 2회차) | 설명 |
+| category | 건수 (1회차 → 2회차 → 접근 제어 확장) | 설명 |
 | --- | --- | --- |
 | single_doc | 12 → 30 | 문서 1건이 정답, 전체 권한. 절반은 패러프레이즈·약어 표현 |
 | cross_doc | 3 → 10 | 2개 문서가 모두 필요 |
 | distractor | 4 → 15 | 한쪽 문서가 정답, 같은 계열 나머지는 forbidden(1건 이상) |
-| acl_task | 5 → 10 | task 문서 질문. 권한 있음 / 없음(빈 목록, 다른 task) 쌍 |
-| acl_restricted | 3 → 6 | restricted 문서. 열람 가능 / 불가 |
+| acl_task | 5 → 10 → 25 | task 문서 질문. 권한 있음 / 없음(빈 목록, 다른 task) 쌍 |
+| acl_restricted | 3 → 6 → 13 | restricted 문서. 열람 가능 / 불가 |
 | out_of_corpus | 3 → 9 | 코퍼스 밖 질문. top similarity만 기록 |
 
 긴 문서를 대상으로 한 8건(single_doc 6, cross_doc 2)은 `expected_substrings`(정답 청크에만 있는 문구)를 가져 청크 단위 적중을 채점한다.
@@ -64,6 +64,28 @@ distractor 쌍이다. 기존 `tests/live/fixtures/corpus`와 주제가 겹치지
 각 케이스의 `access`(`accessible_task_ids`, `can_view_restricted`)는 `retriever.AccessFilter`로
 변환되어 검색에 적용된다. 접근 불가 케이스는 `expected_doc_keys: []`이고 해당 문서는
 `forbidden_doc_keys`에 들어간다.
+
+#### 접근 제어 확장 (r081~r102, 22건)
+
+필터를 껐을 때와 켰을 때를 비교하려고 권한 없는 조건의 케이스를 10건에서 32건(acl_task 21, acl_restricted 11)으로 늘렸다. 추가한 22건은 모두 `expected_doc_keys`가 비어 있어 recall·MRR·hit@1 채점 대상(61건)은 그대로다. r001~r080은 바꾸지 않았다. 80건으로 잰 회차(2~4회차, 5회차 R0)의 전체 행과 케이스 수·마진을 비교할 때는 r080까지만 집계한다.
+
+권한이 걸린 문서는 40건 중 11건(task 지정 8, restricted 3)이며, 문서별 권한 없는 조건의 질의 수는 다음과 같다.
+
+| 문서 | 접근 | 기존 | 추가 | 합계 |
+| --- | --- | --- | --- | --- |
+| settlement-design | task-billing | 1 | 2 | 3 |
+| retro-billing | task-billing | 1 | 2 | 3 |
+| meeting-2026-09-w1 | task-billing | 0 | 2 | 2 |
+| meeting-2026-09-w2 | task-billing | 1 | 2 | 3 |
+| meeting-2026-10-w1 | task-billing | 1 | 2 | 3 |
+| settlement-daily | task-billing | 0 | 1 | 1 |
+| settlement-monthly | task-billing | 1 | 2 | 3 |
+| onboarding | task-onboarding | 1 | 2 | 3 |
+| hr-payroll-schema | restricted | 2 | 3 | 5 |
+| hr-benefits | restricted | 1 | 2 | 3 |
+| hr-leave-policy | restricted | 1 | 2 | 3 |
+
+r069는 forbidden이 3건(settlement-monthly, settlement-daily, settlement-design)이지만 답이 있는 settlement-monthly로 한 번만 셌다. r093은 r070의 권한 없음 쌍이라 질문이 같고, 나머지 21건은 기존 케이스가 묻지 않은 사실을 묻는다. 새 케이스의 `forbidden_doc_keys`에는 답이 있는 문서 1건만 넣었다.
 
 ## 지표 정의
 
@@ -98,7 +120,8 @@ RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live [--limit N] 
 PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-YYYYmmdd-HHMMSS.jsonl
 ```
 
-- 비용: 임베딩만 발생한다. 시드 40문서(청크 단위 임베딩, 약 130청크) + 질의 80건(질의당 1회). LLM 호출은 없다.
+- 비용: 임베딩만 발생한다. 시드 40문서(청크 단위 임베딩, 약 130청크) + 질의 102건(질의당 1회). LLM 호출은 없다.
+- `--no-access-filter`(`--live` 전용): 모든 케이스를 전체 권한으로 검색한다. 채점은 케이스의 `forbidden_doc_keys` 그대로라 ACL leak 열이 "필터가 없으면 노출되는 케이스 수"가 된다. 메타 파일의 `access_filter`가 `false`로 남는다.
 - `--manifest PATH --cases PATH`로 다른 문서 셋·케이스 파일을 지정할 수 있다.
 - `CHUNK_CONTEXT_ENABLED=true`(실행 환경변수)로 시딩하면 청크 문맥 보강 임베딩(`app/core/rag/chunk_context.py`)이 적용된다. 레코드에 `chunk_context`·`chunk_context_bm25` 플래그가 기록된다. 청크 수만큼 문맥 생성 모델 호출이 추가된다.
 - `--rerank`(`--live` 전용, `RERANK_ENABLED=true` 필요): 후보 `RERANK_CANDIDATES`건을 가져와 `app/core/rag/reranker.py`로 재정렬한 결과(`reranked`)를 원래 순서(`retrieved`)와 함께 저장한다. 케이스당 리랭크 모델 호출 1회가 추가된다. `--rerank-interval SEC`는 케이스 간 대기, `--rerank-retries N`은 429(요청 제한) 시 15·30·60초 백오프 재시도 횟수다(평가 전용, 앱 경로는 재시도 없이 fail-open). `--from-cache`는 `reranked`가 있으면 기준선·리랭크·차이 표를 함께 출력한다.
@@ -364,7 +387,7 @@ s023은 정답 문구를 2개에서 1개로 줄였다. 지금 셋에는 정답 �
 - `tests/test_rag_docset_struct.py`의 `test_dataset_frozen`이 건수와 이 값을 고정한다. 문서, 커밋, 케이스 중 하나라도 바꾸면 테스트가 실패한다.
 - 기준선과 최종 측정은 이 값이 같은 실행끼리만 비교한다. 데이터셋을 바꿔야 하면 기준선부터 다시 잰다.
 
-`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `top_k`, `rerank`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
+`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `chunker_version`, `chunk_context_bm25`, `top_k`, `rerank`, `access_filter`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
 
 ### 오프라인 보존율 (이번 변경 기준)
 
