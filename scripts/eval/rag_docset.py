@@ -8,6 +8,8 @@ RAG 품질 검증 문서 셋(X2) 로더/시딩 모듈.
 - 질의 케이스: scripts/eval/datasets/rag_cases.jsonl
 - load_manifest / load_cases / load_commits / doc_allowed / access_filter_for / normalize_ws / source_texts / validate_substrings /
   preserve_report / dataset_sha256 는 순수 함수(API 호출 없음)이며 tests가 오프라인으로 검증합니다.
+- chunk_corpus 는 코퍼스를 시딩과 같은 순서·방식으로 청킹만 합니다(API 호출 없음). structure_report(청크 구조 지표)와
+  scripts/eval/rag_bm25_eval.py(BM25 단독 평가)가 이 결과를 씁니다.
 - seed_docset_async 는 실제 임베딩 API를 호출하므로 RUN_LIVE_LLM=1 게이트 뒤에서만 호출하세요.
 """
 
@@ -21,9 +23,10 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.rag.chunker import chunk_document
+from app.core.rag.chunker import TEXT_CHUNK_SIZE, chunk_document
 from app.core.rag.retriever import AccessFilter
 from app.schemas.ingestion import CommitData
+from scripts.eval import chunk_structure_metrics as csm
 
 _DATASET_DIR = Path(__file__).resolve().parent / "datasets"
 DOCSET_DIR = _DATASET_DIR / "rag_docset"
@@ -333,23 +336,91 @@ def _doc_type_for(entry: DocEntry, force_doc_type: str | None) -> str:
     return force_doc_type or entry.ingest_doc_type or "md"
 
 
+@dataclass(frozen=True)
+class CorpusChunk:
+    """코퍼스를 운영과 같은 방식으로 청킹한 결과 한 건입니다(API 호출 없이 계산)."""
+
+    doc_key: str
+    source_kind: str  # "document" / "git_commit"
+    doc_group: str | None  # doc_group_of(entry)
+    chunk_index: int  # chunk_metadata["chunk_index"]
+    content: str
+    char_start: int | None
+    char_end: int | None
+    # 임베딩에 들어가는 텍스트. 운영 파이프라인이 바뀌면 _embed_input_of만 바꿉니다.
+    embed_input: str
+
+
+def _embed_input_of(source_kind: str, content: str) -> str:
+    """청크의 임베딩 입력 텍스트를 정합니다.
+
+    운영 파이프라인이 바뀌면 여기만 바꿉니다. 현재 Git 청크는 content 그대로 임베딩하고
+    (app/pipelines/git_ingestion.py), 문서 청크도 청크 문맥 기능이 꺼져 있으면 content 그대로입니다
+    (app/pipelines/document_ingestion.py).
+    """
+    return content
+
+
+def bm25_index_text(chunk: CorpusChunk) -> str:
+    """BM25 색인에 쓸 텍스트를 정합니다.
+
+    운영 파이프라인이 바뀌면 여기만 바꿉니다. 현재는 CHUNK_CONTEXT_BM25가 꺼진 운영과 같게
+    content만 사용합니다(app/core/rag/bm25_index.py).
+    """
+    return chunk.content
+
+
+def chunk_corpus(
+    entries: list[DocEntry],
+    force_doc_type: str | None = None,
+    texts: dict[str, str] | None = None,
+) -> list[CorpusChunk]:
+    """시딩과 같은 순서(문서 manifest 순 -> 커밋 manifest 순, 각 소스 안에서는 청크 순서)로 코퍼스를 청킹합니다.
+
+    문서는 _doc_type_for(), 커밋은 "git_diff"로 chunk_document를 호출합니다. texts를 주면 원문을 다시 읽지 않습니다.
+    """
+    if texts is None:
+        texts = source_texts(entries)
+    corpus: list[CorpusChunk] = []
+    for source_kind in ("document", "git_commit"):
+        for entry in entries:
+            if entry.source_kind != source_kind:
+                continue
+            doc_type = "git_diff" if source_kind == "git_commit" else _doc_type_for(entry, force_doc_type)
+            for chunk in chunk_document(texts[entry.doc_key], doc_type):
+                meta = chunk.chunk_metadata
+                corpus.append(
+                    CorpusChunk(
+                        doc_key=entry.doc_key,
+                        source_kind=source_kind,
+                        doc_group=doc_group_of(entry),
+                        chunk_index=meta["chunk_index"],
+                        content=chunk.content,
+                        char_start=meta.get("char_start"),
+                        char_end=meta.get("char_end"),
+                        embed_input=_embed_input_of(source_kind, chunk.content),
+                    )
+                )
+    return corpus
+
+
 def preserve_report(
     entries: list[DocEntry], cases: list[RagCase], force_doc_type: str | None = None
 ) -> dict:
     """API 없이 청킹만 해서 정답 문구 보존율을 계산합니다.
 
-    문서는 _doc_type_for(), 커밋은 "git_diff"로 chunk_document를 호출합니다. 정답 문구가 "보존"되었다는 것은
+    문서는 _doc_type_for(), 커밋은 "git_diff"로 chunk_document를 호출합니다(chunk_corpus). 정답 문구가 "보존"되었다는 것은
     정답 문서 중 하나의 청크 하나가 공백 정규화 후 그 문구를 통째로 포함한다는 뜻입니다.
     expected_substrings가 없는 케이스는 집계에서 제외합니다.
     """
-    texts = source_texts(entries)
-    chunks_by_doc: dict[str, list[str]] = {}
+    chunks_by_doc: dict[str, list[str]] = {entry.doc_key: [] for entry in entries}
+    for chunk in chunk_corpus(entries, force_doc_type):
+        chunks_by_doc[chunk.doc_key].append(normalize_ws(chunk.content))
     chunk_counts_by_kind: dict[str, int] = {}
     for entry in entries:
-        doc_type = "git_diff" if entry.source_kind == "git_commit" else _doc_type_for(entry, force_doc_type)
-        chunks = [normalize_ws(c.content) for c in chunk_document(texts[entry.doc_key], doc_type)]
-        chunks_by_doc[entry.doc_key] = chunks
-        chunk_counts_by_kind[entry.source_kind] = chunk_counts_by_kind.get(entry.source_kind, 0) + len(chunks)
+        chunk_counts_by_kind[entry.source_kind] = chunk_counts_by_kind.get(entry.source_kind, 0) + len(
+            chunks_by_doc[entry.doc_key]
+        )
 
     case_rows = []
     for case in cases:
@@ -396,6 +467,96 @@ def preserve_report(
             "by_source_kind": chunk_counts_by_kind,
             "by_doc": {k: len(v) for k, v in chunks_by_doc.items()},
         },
+    }
+
+
+def structure_report(entries: list[DocEntry], force_doc_type: str | None = None) -> dict:
+    """API 없이 청크 구조 지표를 계산합니다(형식은 chunk_structure_metrics.render_structure_markdown 참고).
+
+    블록 절단율은 source_kind가 "document"인 문서만, 블록 최대 길이는 TEXT_CHUNK_SIZE로 계산합니다.
+    원문 일치율은 문서·Git 모두, Git 문맥 보유율은 임베딩 입력(CorpusChunk.embed_input) 기준으로 계산합니다.
+    """
+    texts = source_texts(entries)
+    commits = resolve_commits(entries)
+    corpus = chunk_corpus(entries, force_doc_type, texts=texts)
+    by_doc: dict[str, list[CorpusChunk]] = {entry.doc_key: [] for entry in entries}
+    for chunk in corpus:
+        by_doc[chunk.doc_key].append(chunk)
+
+    docs: list[dict] = []
+    cut_blocks: list[dict] = []
+    for source_kind in ("document", "git_commit"):
+        for entry in entries:
+            if entry.source_kind != source_kind:
+                continue
+            chunks = by_doc[entry.doc_key]
+            text = texts[entry.doc_key]
+            row: dict = {
+                "doc_key": entry.doc_key,
+                "source_kind": source_kind,
+                "doc_group": doc_group_of(entry),
+                "n_chunks": len(chunks),
+                "chunk_length": csm.length_stats([len(c.content) for c in chunks]),
+                "source_match": csm.source_match_stats(text, [(c.content, c.char_start, c.char_end) for c in chunks]),
+                "block_cut": None,
+                "git_context": None,
+            }
+            if source_kind == "document":
+                row["block_cut"] = csm.block_cut_stats(text.strip(), [c.content for c in chunks], TEXT_CHUNK_SIZE)
+                for kind_stats in row["block_cut"].values():
+                    cut_blocks += [
+                        {"doc_key": entry.doc_key, "doc_group": row["doc_group"], **block}
+                        for block in kind_stats["cut_blocks"]
+                    ]
+            else:
+                commit = commits[entry.doc_key]
+                message = (commit.message or "").strip()
+                first_line = message.splitlines()[0] if message else ""
+                spans = csm.commit_file_spans(text, [f.file_path for f in commit.changed_files])
+                row["git_context"] = csm.git_context_stats(
+                    text,
+                    commit.commit_hash,
+                    commit.short_hash,
+                    first_line,
+                    spans,
+                    [(c.embed_input, c.content, c.char_start, c.char_end) for c in chunks],
+                )
+            docs.append(row)
+
+    document_rows = [d for d in docs if d["source_kind"] == "document"]
+    git_rows = [d for d in docs if d["source_kind"] == "git_commit"]
+    by_group: dict[str, list[dict]] = {}
+    for row in document_rows:
+        by_group.setdefault(row["doc_group"] or "-", []).append(row["block_cut"])
+    group_order = [g for g in (*DOC_GROUPS, "-") if g in by_group]
+
+    chunk_stats = {}
+    for kind, rows in (("document", document_rows), ("git_commit", git_rows)):
+        if not rows:
+            continue
+        chunk_stats[kind] = {
+            "n_docs": len(rows),
+            "n_chunks": sum(r["n_chunks"] for r in rows),
+            "chunk_length": csm.length_stats([len(c.content) for c in corpus if c.source_kind == kind]),
+            "chunks_per_doc": csm.length_stats([r["n_chunks"] for r in rows]),
+        }
+
+    return {
+        "doc_type_mode": f"forced:{force_doc_type}" if force_doc_type else "manifest",
+        "block_max_chars": TEXT_CHUNK_SIZE,
+        "block_cut": {
+            "overall": csm.merge_block_cut_stats([r["block_cut"] for r in document_rows]),
+            "by_group": {g: csm.merge_block_cut_stats(by_group[g]) for g in group_order},
+        },
+        "source_match": {
+            kind: csm.merge_source_match_stats([r["source_match"] for r in rows])
+            for kind, rows in (("document", document_rows), ("git_commit", git_rows))
+            if rows
+        },
+        "git_context": csm.merge_git_context_stats([r["git_context"] for r in git_rows]) if git_rows else None,
+        "chunks": {"by_source": chunk_stats},
+        "docs": docs,
+        "cut_blocks": cut_blocks,
     }
 
 
