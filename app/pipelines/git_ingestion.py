@@ -37,7 +37,8 @@ from app.core.embeddings.embedder import embed_texts
 from app.core.llm.provider import call_structured
 from app.core.metrics import record_metric
 from app.core.rag.bm25_index import get_bm25_manager
-from app.core.rag.chunker import chunk_document
+from app.core.rag.chunker import Chunk, chunk_document
+from app.core.rag.git_chunker import GitFileBlock, chunk_commit_v2
 from app.db.models import ChunkSourceType, DocumentChunk, GitCommit, GitCommitAnalysis
 from app.db.session import SessionLocal, log_embedding_usage
 from app.db.vector_store import get_vector_store
@@ -46,6 +47,8 @@ from app.schemas.ingestion import CommitData, GitChangedFileData
 logger = logging.getLogger(__name__)
 
 MAX_ANALYSIS_CHARS = 8000
+# v2 청크 문맥에 넣는 커밋 메시지 제목(첫 줄) 최대 길이
+_CONTEXT_SUBJECT_MAX_CHARS = 200
 
 
 @dataclass
@@ -550,7 +553,7 @@ async def _index_commit_if_needed(
         )
         return existing_chunks[0].vector_id, 0, None, 0, len(existing_chunks), 0, 0, 0.0
 
-    chunks = chunk_document(commit_text, doc_type="git_diff")
+    chunks = chunk_commit(commit, commit_text)
     if not chunks:
         logger.warning(
             "git_ingestion: no chunks generated. commit_hash=%s",
@@ -558,10 +561,12 @@ async def _index_commit_if_needed(
         )
         return None, 0, None, 0, 0, 0, 0, 0.0
 
-    embedding_input_chars = sum(len(chunk.content) for chunk in chunks)
+    # 임베딩 입력은 청크 문맥(v2)을 앞에 붙인 텍스트이고, 저장되는 content는 원문 그대로다.
+    embed_inputs = build_git_embed_inputs(chunks)
+    embedding_input_chars = sum(len(text) for text in embed_inputs)
 
     embed_start = time.perf_counter()
-    result = await embed_texts([chunk.content for chunk in chunks])
+    result = await embed_texts(embed_inputs)
     embed_ms = (time.perf_counter() - embed_start) * 1000
 
     pending: list[tuple[DocumentChunk, list[float], str]] = []
@@ -615,6 +620,84 @@ async def _index_commit_if_needed(
         primary_vector_id, result.total_tokens, result.embedding_model, len(chunks), 0,
         embedding_input_chars, getattr(result, "provider_tokens", None), embed_ms,
     )
+
+
+def chunk_commit(
+    commit: CommitData,
+    commit_text: str | None = None,
+    *,
+    chunker_version: str | None = None,
+) -> list[Chunk]:
+    """커밋을 청킹합니다. v1은 기존 슬라이딩 윈도우, v2는 파일/hunk 경계 + 청크별 커밋·파일 문맥입니다."""
+    if chunker_version is None:
+        chunker_version = getattr(get_settings(), "chunker_version", "v1")
+    if commit_text is None:
+        commit_text = _build_commit_text(commit)
+
+    if chunker_version != "v2":
+        return chunk_document(commit_text, doc_type="git_diff")
+
+    if not commit.changed_files:
+        # 레거시 diff 문자열 payload: 파일 경계를 알 수 없어 v1 분할을 쓰고 메타데이터만 맞춘다.
+        chunks = chunk_document(commit_text, doc_type="git_diff")
+        for chunk in chunks:
+            chunk.chunk_metadata.update(
+                {
+                    "chunker_version": "v2",
+                    "file_paths": [],
+                    "change_types": [],
+                    "hunk_index": None,
+                    "part": None,
+                }
+            )
+    else:
+        blocks = [
+            GitFileBlock(f.file_path, f.change_type, _format_changed_file(f))
+            for f in commit.changed_files
+        ]
+        body_start = len(commit_text) - len(_build_diff_text(commit))
+        v2_chunks = chunk_commit_v2(commit_text, body_start, blocks)
+        if v2_chunks is None:
+            logger.warning(
+                "git_ingestion: v2 chunking failed to locate file blocks, falling back to v1. "
+                "commit_hash=%s",
+                commit.commit_hash,
+            )
+            return chunk_document(commit_text, doc_type="git_diff")
+        chunks = v2_chunks
+
+    for chunk in chunks:
+        if chunk.chunk_metadata.get("chunk_index") == 0:
+            continue
+        chunk.chunk_metadata["context"] = _build_chunk_context(commit, chunk)
+        chunk.chunk_metadata["context_kind"] = "rule"
+    return chunks
+
+
+def _build_chunk_context(commit: CommitData, chunk: Chunk) -> str:
+    """임베딩 입력 앞에 붙일 문맥. author_email 등 개인정보는 넣지 않는다."""
+    short = commit.short_hash or commit.commit_hash[:7]
+    message = (commit.message or "").strip()
+    subject = message.splitlines()[0][:_CONTEXT_SUBJECT_MAX_CHARS] if message else ""
+    context = f"commit {short}: {subject}" if subject else f"commit {short}"
+
+    file_paths = chunk.chunk_metadata.get("file_paths") or []
+    if file_paths:
+        file_line = f"File: {file_paths[0]}"
+        # 경로가 다른 경로의 접두인 경우(a.py / a.pyx)를 구분하려고 줄 단위로 비교한다.
+        if chunk.content != file_line and not chunk.content.startswith(file_line + "\n"):
+            context += f"\n{file_line}"
+    return context
+
+
+def build_git_embed_inputs(chunks: list[Chunk]) -> list[str]:
+    """청크별 임베딩 입력. 문서 인덱싱과 같이 문맥이 있으면 '문맥\n\n원문' 형태로 만든다."""
+    return [
+        f"{context}\n\n{chunk.content}"
+        if (context := (chunk.chunk_metadata or {}).get("context"))
+        else chunk.content
+        for chunk in chunks
+    ]
 
 
 def _build_commit_text(commit: CommitData) -> str:
