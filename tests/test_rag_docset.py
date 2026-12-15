@@ -29,8 +29,8 @@ EXPECTED_COUNTS = {
     "single_doc": 30,
     "cross_doc": 10,
     "distractor": 15,
-    "acl_task": 10,
-    "acl_restricted": 6,
+    "acl_task": 25,
+    "acl_restricted": 13,
     "out_of_corpus": 9,
 }
 
@@ -96,7 +96,7 @@ def test_manifest_access_design(manifest):
 def test_cases_load_and_counts(cases):
     assert len({c.id for c in cases}) == len(cases)
     assert Counter(c.category for c in cases) == EXPECTED_COUNTS
-    assert [c.id for c in cases] == [f"r{i:03d}" for i in range(1, 81)]
+    assert [c.id for c in cases] == [f"r{i:03d}" for i in range(1, 103)]
 
 
 def test_case_keys_exist_in_manifest(cases, by_key):
@@ -119,6 +119,15 @@ def test_case_acl_consistency(cases, by_key):
             assert not set(case.expected_doc_keys) & set(case.forbidden_doc_keys), case.id
         if case.category == "out_of_corpus":
             assert not case.expected_doc_keys and not case.forbidden_doc_keys
+
+
+def test_acl_denied_cases(cases, by_key):
+    """권한 없는 조건 케이스: 건수, 질문 중복 없음, 권한이 걸린 문서 전부를 다룸."""
+    denied = [c for c in cases if c.category.startswith("acl_") and not c.expected_doc_keys]
+    assert Counter(c.category for c in denied) == {"acl_task": 21, "acl_restricted": 11}
+    assert len({normalize_ws(c.question) for c in denied}) == len(denied)
+    gated = {k for k, e in by_key.items() if e.task_id is not None or e.sensitivity_level == "restricted"}
+    assert {key for c in denied for key in c.forbidden_doc_keys} == gated
 
 
 def test_cross_doc_has_two_expected(cases):

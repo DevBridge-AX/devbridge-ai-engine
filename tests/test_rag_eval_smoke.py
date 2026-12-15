@@ -1,7 +1,7 @@
 """
 scripts/eval/rag_eval.py --live 경로 오프라인 스모크 테스트 (X2).
 
-유료 실행(실 임베딩: 문서 40건 + 질의 80건) 전에 배관(plumbing)이 깨지지 않았는지만 확인합니다.
+유료 실행(실 임베딩: 문서 40건 + 질의 102건) 전에 배관(plumbing)이 깨지지 않았는지만 확인합니다.
 임베딩은 결정적 가짜(문자 bigram 해시 벡터)로 대체하며 네트워크/LLM 호출이 없습니다.
 검색 품질(recall 등)은 가짜 임베딩이라 의미가 없으므로 단언하지 않고, 구조/매핑/접근 제어만 검증합니다.
 """
@@ -34,7 +34,7 @@ _REQUIRED_KEYS = {
     "seed_id",
     "substring_format",
 }
-_N_CASES = 80
+_N_CASES = 102
 
 
 def _fake_vector(text: str) -> list[float]:
@@ -129,7 +129,7 @@ def test_collect_records_acl(records):
             assert item["doc_key"] not in record["forbidden_doc_keys"], record["id"]
             assert doc_allowed(manifest[item["doc_key"]], case.access), record["id"]
         checked += 1
-    assert checked == 16
+    assert checked == 38
 
 
 def test_substring_hit_matches_chunk_content(records):
