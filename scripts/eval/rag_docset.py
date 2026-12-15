@@ -23,6 +23,7 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.config import get_settings
 from app.core.rag.chunker import TEXT_CHUNK_SIZE, chunk_document
 from app.core.rag.retriever import AccessFilter
 from app.schemas.ingestion import CommitData
@@ -347,26 +348,21 @@ class CorpusChunk:
     content: str
     char_start: int | None
     char_end: int | None
-    # 임베딩에 들어가는 텍스트. 운영 파이프라인이 바뀌면 _embed_input_of만 바꿉니다.
+    # 임베딩에 들어가는 텍스트. Git 청크는 운영과 같은 build_git_embed_inputs(app/pipelines/git_ingestion.py)로 만들고,
+    # 문서 청크는 청크 문맥 기능이 꺼져 있어 content 그대로입니다.
     embed_input: str
-
-
-def _embed_input_of(source_kind: str, content: str) -> str:
-    """청크의 임베딩 입력 텍스트를 정합니다.
-
-    운영 파이프라인이 바뀌면 여기만 바꿉니다. 현재 Git 청크는 content 그대로 임베딩하고
-    (app/pipelines/git_ingestion.py), 문서 청크도 청크 문맥 기능이 꺼져 있으면 content 그대로입니다
-    (app/pipelines/document_ingestion.py).
-    """
-    return content
+    # 청크 문맥(chunk_metadata["context"]). CHUNKER_VERSION=v2의 Git 청크(첫 청크 제외)만 값이 있습니다.
+    context: str | None = None
 
 
 def bm25_index_text(chunk: CorpusChunk) -> str:
     """BM25 색인에 쓸 텍스트를 정합니다.
 
-    운영 파이프라인이 바뀌면 여기만 바꿉니다. 현재는 CHUNK_CONTEXT_BM25가 꺼진 운영과 같게
-    content만 사용합니다(app/core/rag/bm25_index.py).
+    app/core/rag/bm25_index.py와 같이 CHUNK_CONTEXT_BM25가 켜져 있고 청크 문맥이 있으면
+    "문맥\\n원문", 아니면 content만 사용합니다.
     """
+    if chunk.context and get_settings().chunk_context_bm25:
+        return f"{chunk.context}\n{chunk.content}"
     return chunk.content
 
 
@@ -377,17 +373,26 @@ def chunk_corpus(
 ) -> list[CorpusChunk]:
     """시딩과 같은 순서(문서 manifest 순 -> 커밋 manifest 순, 각 소스 안에서는 청크 순서)로 코퍼스를 청킹합니다.
 
-    문서는 _doc_type_for(), 커밋은 "git_diff"로 chunk_document를 호출합니다. texts를 주면 원문을 다시 읽지 않습니다.
+    문서는 _doc_type_for()로 chunk_document를, 커밋은 운영과 같은 git_ingestion.chunk_commit을 호출합니다
+    (CHUNKER_VERSION 설정을 따름). texts를 주면 원문을 다시 읽지 않습니다.
     """
+    from app.pipelines import git_ingestion
+
     if texts is None:
         texts = source_texts(entries)
+    commits = resolve_commits(entries)
     corpus: list[CorpusChunk] = []
     for source_kind in ("document", "git_commit"):
         for entry in entries:
             if entry.source_kind != source_kind:
                 continue
-            doc_type = "git_diff" if source_kind == "git_commit" else _doc_type_for(entry, force_doc_type)
-            for chunk in chunk_document(texts[entry.doc_key], doc_type):
+            if source_kind == "git_commit":
+                chunks = git_ingestion.chunk_commit(commits[entry.doc_key], texts[entry.doc_key])
+                embed_inputs = git_ingestion.build_git_embed_inputs(chunks)
+            else:
+                chunks = chunk_document(texts[entry.doc_key], _doc_type_for(entry, force_doc_type))
+                embed_inputs = [chunk.content for chunk in chunks]
+            for chunk, embed_input in zip(chunks, embed_inputs):
                 meta = chunk.chunk_metadata
                 corpus.append(
                     CorpusChunk(
@@ -398,7 +403,8 @@ def chunk_corpus(
                         content=chunk.content,
                         char_start=meta.get("char_start"),
                         char_end=meta.get("char_end"),
-                        embed_input=_embed_input_of(source_kind, chunk.content),
+                        embed_input=embed_input,
+                        context=meta.get("context") or None,
                     )
                 )
     return corpus
@@ -409,7 +415,7 @@ def preserve_report(
 ) -> dict:
     """API 없이 청킹만 해서 정답 문구 보존율을 계산합니다.
 
-    문서는 _doc_type_for(), 커밋은 "git_diff"로 chunk_document를 호출합니다(chunk_corpus). 정답 문구가 "보존"되었다는 것은
+    문서·커밋 청킹은 chunk_corpus를 따릅니다. 정답 문구가 "보존"되었다는 것은
     정답 문서 중 하나의 청크 하나가 공백 정규화 후 그 문구를 통째로 포함한다는 뜻입니다.
     expected_substrings가 없는 케이스는 집계에서 제외합니다.
     """
@@ -459,6 +465,7 @@ def preserve_report(
     split_values = sorted({r["split"] for r in case_rows if r["split"] is not None})
     return {
         "doc_type_mode": f"forced:{force_doc_type}" if force_doc_type else "manifest",
+        "chunker_version": get_settings().chunker_version,
         "cases": case_rows,
         "overall": rate(case_rows),
         "categories": categories,
@@ -543,6 +550,7 @@ def structure_report(entries: list[DocEntry], force_doc_type: str | None = None)
 
     return {
         "doc_type_mode": f"forced:{force_doc_type}" if force_doc_type else "manifest",
+        "chunker_version": get_settings().chunker_version,
         "block_max_chars": TEXT_CHUNK_SIZE,
         "block_cut": {
             "overall": csm.merge_block_cut_stats([r["block_cut"] for r in document_rows]),

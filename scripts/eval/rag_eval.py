@@ -380,7 +380,10 @@ def _fmt_rate(value: float | None) -> str:
 
 def render_preserve_markdown(report: dict) -> str:
     """preserve_report 결과를 markdown 표(전체·카테고리·split)와 보존 실패 케이스 id 목록으로 렌더링합니다."""
-    lines = [f"doc_type_mode: {report['doc_type_mode']}", ""]
+    lines = [f"doc_type_mode: {report['doc_type_mode']}"]
+    if report.get("chunker_version"):
+        lines.append(f"chunker_version: {report['chunker_version']}")
+    lines.append("")
     lines += [
         "| 구분 | 정답 문구 수 | 보존 수 | 보존율 | 케이스 보존율 |",
         "|---|---|---|---|---|",
@@ -428,6 +431,17 @@ def _render_report(records: list[dict], k: int) -> str:
     )
 
 
+def _chunk_settings_meta() -> dict:
+    """메타 파일에 적는 청킹 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_BM25)."""
+    from app.config import get_settings
+
+    settings = get_settings()
+    return {
+        "chunker_version": settings.chunker_version,
+        "chunk_context_bm25": bool(settings.chunk_context_bm25),
+    }
+
+
 def _write_bm25_meta(out_path: Path, args, corpus_chunks: int, mode: str) -> None:
     """--bm25-only 결과의 메타 파일을 씁니다(--live 메타와 같은 형식에 mode 등을 더하고 시딩 통계는 없음)."""
     meta = {
@@ -437,6 +451,7 @@ def _write_bm25_meta(out_path: Path, args, corpus_chunks: int, mode: str) -> Non
         "cases": str(args.cases),
         "dataset_sha256": dataset_sha256(args.manifest, args.cases),
         "git_sha": _git_sha(),
+        **_chunk_settings_meta(),
         "top_k": args.top_k,
         "rerank": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -709,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
             "cases": str(args.cases),
             "dataset_sha256": dataset_sha256(args.manifest, args.cases),
             "git_sha": _git_sha(),
+            **_chunk_settings_meta(),
             "top_k": args.top_k,
             "rerank": bool(args.rerank),
             "created_at": datetime.now(timezone.utc).isoformat(),
