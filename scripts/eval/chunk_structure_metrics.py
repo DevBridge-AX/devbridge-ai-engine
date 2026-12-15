@@ -337,7 +337,10 @@ def _block_cut_row(label: str, stats: dict) -> str:
 
 def render_structure_markdown(report: dict, verbose: bool = False) -> str:
     """structure_report 결과를 표로 렌더링합니다. verbose면 문서별 행과 잘린 블록 목록을 덧붙입니다."""
-    lines = [f"doc_type_mode: {report['doc_type_mode']}", ""]
+    lines = [f"doc_type_mode: {report['doc_type_mode']}"]
+    if report.get("chunker_version"):
+        lines.append(f"chunker_version: {report['chunker_version']}")
+    lines.append("")
 
     lines += [
         f"블록 절단율 (문서만, 블록 최대 길이 {report['block_max_chars']}자 초과는 제외하고 건수만 표시)",

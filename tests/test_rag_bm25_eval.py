@@ -391,3 +391,79 @@ def test_structure_report_on_real_struct_set(capsys):
 def test_structure_report_conflicts_with_live_and_cache(extra):
     with pytest.raises(SystemExit):
         _run_main(["--structure-report", *extra])
+
+
+# ---------------------------------------------------------------------------
+# CHUNKER_VERSION=v2 / CHUNK_CONTEXT_BM25 (Git 청크 문맥)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def chunker_v2(monkeypatch):
+    monkeypatch.setenv("CHUNKER_VERSION", "v2")
+    get_settings.cache_clear()
+    yield
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
+def test_default_v1_git_chunks_have_no_context(struct_corpus):
+    git = [c for c in struct_corpus if c.source_kind == "git_commit"]
+    assert git and all(c.context is None and c.embed_input == c.content for c in git)
+    assert get_settings().chunker_version == "v1"
+
+
+def test_v2_git_chunks_carry_context_and_prefixed_embed_input(struct_entries, chunker_v2):
+    corpus = chunk_corpus(struct_entries)
+    git = [c for c in corpus if c.source_kind == "git_commit"]
+    assert all(c.context is None for c in corpus if c.source_kind == "document")
+    assert all(c.embed_input == c.content for c in corpus if c.source_kind == "document")
+    for c in git:
+        if c.chunk_index == 0:
+            assert c.context is None and c.embed_input == c.content
+        else:
+            assert c.context and c.context.startswith("commit ")
+            assert c.embed_input == f"{c.context}\n\n{c.content}"
+
+
+def test_bm25_index_text_honours_context_flag(monkeypatch):
+    chunk = CorpusChunk("k", "git_commit", None, 1, "본문", None, None, "문맥\n\n본문", context="문맥")
+    plain = CorpusChunk("k", "git_commit", None, 0, "본문", None, None, "본문")
+    for flag, expected in ((False, "본문"), (True, "문맥\n본문")):
+        monkeypatch.setenv("CHUNK_CONTEXT_BM25", "true" if flag else "false")
+        get_settings.cache_clear()
+        try:
+            assert rag_bm25_eval.bm25_index_text(chunk) == expected
+            assert rag_bm25_eval.bm25_index_text(plain) == "본문"
+        finally:
+            get_settings.cache_clear()
+
+
+def test_structure_report_v2_git_context_full_and_source_match(struct_entries, chunker_v2):
+    from scripts.eval.chunk_structure_metrics import render_structure_markdown
+    from scripts.eval.rag_docset import structure_report
+
+    report = structure_report(struct_entries)
+    assert report["chunker_version"] == "v2"
+    assert report["git_context"]["full_rate"] == 1.0
+    assert report["source_match"]["git_commit"]["substring_rate"] == 1.0
+    assert report["source_match"]["git_commit"]["offset_rate"] == 1.0
+    assert "chunker_version: v2" in render_structure_markdown(report)
+
+
+def test_structure_report_v1_reports_version(struct_entries):
+    from scripts.eval.chunk_structure_metrics import render_structure_markdown
+    from scripts.eval.rag_docset import structure_report
+
+    report = structure_report(struct_entries)
+    assert report["chunker_version"] == "v1"
+    assert report["git_context"]["full_rate"] < 1.0
+    assert "chunker_version: v1" in render_structure_markdown(report)
+
+
+def test_bm25_records_record_settings(struct_entries, struct_cases, chunker_v2, monkeypatch):
+    monkeypatch.setenv("CHUNK_CONTEXT_BM25", "true")
+    get_settings.cache_clear()
+    corpus = chunk_corpus(struct_entries)
+    records = rag_bm25_eval.collect_bm25_records(struct_cases[:3], struct_entries, corpus, _TOP_K)
+    assert all(r["chunker_version"] == "v2" and r["chunk_context_bm25"] is True for r in records)

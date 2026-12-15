@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from rank_bm25 import BM25Okapi
 
+from app.config import get_settings
 from app.core.rag.tokenizer import tokenize_for_bm25
 from scripts.eval.rag_docset import CorpusChunk, DocEntry, RagCase, bm25_index_text, doc_group_of
 from scripts.eval.rag_eval_metrics import substring_hits_for_chunk
@@ -97,9 +98,10 @@ def _record(case: RagCase, group_of_key: dict[str, str | None], items: list[dict
         "retrieved": items,
         "margin": items[0]["similarity"] - items[1]["similarity"] if len(items) >= 2 else None,
         "top_similarity": max((r["similarity"] for r in items), default=0.0),
-        # 문맥 기능은 이 모드에서 쓰지 않습니다(색인 텍스트는 bm25_index_text가 정함).
+        # LLM 청크 문맥 생성은 이 모드에서 쓰지 않습니다. BM25 문맥 포함 여부는 설정값을 그대로 기록합니다.
         "chunk_context": False,
-        "chunk_context_bm25": False,
+        "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
+        "chunker_version": get_settings().chunker_version,
         "mode": mode,
         **extra,
     }
