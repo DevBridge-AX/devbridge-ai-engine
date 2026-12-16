@@ -136,6 +136,9 @@ class Settings(BaseSettings):
     # 청크 문맥 보강 임베딩 (기본 off). 켜면 문서 인덱싱 시 청크마다 LLM이 문맥 1~2문장을 생성해
     # 임베딩 입력 앞에만 붙인다(document_chunks.content 원문은 불변). 청크 수만큼 LLM 호출이 추가된다.
     chunk_context_enabled: bool = False
+    # 청크 문맥 모드. off=없음, llm=LLM 생성(chunk_context_enabled=True와 같음), rule=문서 제목과 섹션 경로를
+    # LLM 호출 없이 붙임. None이면 chunk_context_enabled를 따른다(effective_chunk_context_mode 참고).
+    chunk_context_mode: Literal["off", "llm", "rule"] | None = None
     chunk_context_model: str = "gemini-2.5-flash-lite"
     # 문맥 생성 프롬프트에 넣는 문서 전문 최대 길이(초과분은 잘라냄)
     chunk_context_max_doc_chars: int = Field(12000, ge=1000)
@@ -198,6 +201,18 @@ class Settings(BaseSettings):
 
     # LoRA 학습데이터 export 출력 루트 ({dir}/{workspace_id}/{dataset_version}.jsonl)
     training_data_dir: str = "./data/training"
+
+
+def effective_chunk_context_mode(settings) -> str:
+    """청크 문맥 모드를 "off" / "llm" / "rule" 중 하나로 정합니다.
+
+    chunk_context_mode가 명시되면 그 값이 우선하고, 없으면 chunk_context_enabled=True를 "llm"으로,
+    아니면 "off"로 해석합니다(하위 호환). 속성이 없는 가짜 설정 객체에도 안전합니다.
+    """
+    mode = getattr(settings, "chunk_context_mode", None)
+    if mode in ("off", "llm", "rule"):
+        return mode
+    return "llm" if getattr(settings, "chunk_context_enabled", False) else "off"
 
 
 @lru_cache
