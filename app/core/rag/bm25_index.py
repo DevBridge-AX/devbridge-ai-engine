@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.core.rag.tokenizer import get_tokenizer
+from app.core.rag.tokenizer import get_tokenizer, tokenize_for_index
 from app.db.models import DocumentChunk
 
 logger = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class BM25IndexManager:
         # 꺼져 있으면 현행과 동일하게 content만 읽는다.
         include_context = get_settings().chunk_context_bm25
         tokenizer_name = _current_tokenizer_name()
-        tokenize = get_tokenizer(tokenizer_name)
+        get_tokenizer(tokenizer_name)  # 알 수 없는 이름이면 여기서 오류
         columns = [DocumentChunk.id, DocumentChunk.content]
         if include_context:
             columns.append(DocumentChunk.chunk_metadata)
@@ -139,7 +139,8 @@ class BM25IndexManager:
                 context = row[2].get("context")
                 if context:
                     text = f"{context}\n{text}"
-            tokens = tokenize(text)
+            # 느린 토크나이저는 같은 텍스트의 토큰을 재사용한다(재구축 때 다시 분석하지 않음).
+            tokens = tokenize_for_index(tokenizer_name, text)
             if tokens:
                 chunk_ids.append(row[0])
                 corpus.append(tokens)

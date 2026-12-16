@@ -197,3 +197,45 @@ class TestBM25Tokenizer:
         finally:
             monkeypatch.undo()
             get_settings.cache_clear()
+
+
+class TestBM25IndexTokenReuse:
+    """느린 토크나이저는 색인을 다시 만들 때 같은 청크를 다시 분석하지 않는다."""
+
+    def test_rebuild_reuses_tokens_and_retokenizes_changed_chunk(self, monkeypatch):
+        from app.core.rag import tokenizer as tk
+
+        calls: list[str] = []
+
+        def fake_kiwi(text):
+            calls.append(text)
+            return text.split()
+
+        tk.clear_token_cache()
+        monkeypatch.setitem(tk.TOKENIZERS, "kiwi", fake_kiwi)
+        monkeypatch.setattr(tk, "_kiwi_unavailable", False)
+        monkeypatch.setenv("BM25_TOKENIZER", "kiwi")
+        get_settings.cache_clear()
+        try:
+            rows = [
+                MockRow(1, "센터 운영 시간"),
+                MockRow(2, "배포 절차 문서"),
+                MockRow(3, "로그 수집 설정"),
+                MockRow(4, "권한 관리 정책"),
+            ]
+            manager = BM25IndexManager()
+            assert [r.chunk_id for r in manager.search("센터", "ws1", _make_mock_db(rows), top_k=3)] == [1]
+            chunk_calls = [c for c in calls if c != "센터"]
+            assert len(chunk_calls) == 4
+
+            # 무효화 뒤 재구축: 내용이 같은 청크는 다시 분석하지 않고, 바뀐 청크만 분석한다.
+            calls.clear()
+            manager.invalidate("ws1")
+            rows[1] = MockRow(2, "배포 절차 개정 문서")
+            results = manager.search("개정", "ws1", _make_mock_db(rows), top_k=3)
+            assert [r.chunk_id for r in results] == [2]
+            assert [c for c in calls if c != "개정"] == ["배포 절차 개정 문서"]
+        finally:
+            tk.clear_token_cache()
+            monkeypatch.undo()
+            get_settings.cache_clear()

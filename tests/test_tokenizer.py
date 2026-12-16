@@ -200,3 +200,77 @@ class TestKiwi:
             assert tokenize_kiwi(text) == tokenize_for_bm25(text)
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
+
+
+class TestTokenizeForIndex:
+    """색인용 토큰 재사용: 느린 토크나이저만 저장하고, 결과는 직접 토큰화한 것과 같아야 한다."""
+
+    def setup_method(self):
+        from app.core.rag import tokenizer as tk
+
+        tk.clear_token_cache()
+
+    def teardown_method(self):
+        from app.core.rag import tokenizer as tk
+
+        tk.clear_token_cache()
+
+    def test_fast_tokenizers_are_not_stored(self):
+        from app.core.rag import tokenizer as tk
+
+        text = "배송 추적 서비스의 재시도 간격"
+        for name in ("current", "bigram_all", "josa_strip"):
+            assert tk.tokenize_for_index(name, text) == tk.get_tokenizer(name)(text)
+        assert tk.token_cache_info() == {"entries": 0, "hits": 0, "misses": 0}
+
+    def test_unknown_tokenizer_raises(self):
+        import pytest
+
+        from app.core.rag import tokenizer as tk
+
+        with pytest.raises(ValueError):
+            tk.tokenize_for_index("nope", "텍스트")
+
+    def test_cached_tokenizer_reuses_tokens(self, monkeypatch):
+        from app.core.rag import tokenizer as tk
+
+        calls = []
+
+        def fake(text):
+            calls.append(text)
+            return text.split()
+
+        monkeypatch.setitem(tk.TOKENIZERS, "kiwi", fake)
+        monkeypatch.setattr(tk, "_kiwi_unavailable", False)
+        first = tk.tokenize_for_index("kiwi", "가 나 다")
+        first.append("바깥에서 고침")  # 돌려받은 목록을 고쳐도 저장된 값은 그대로여야 한다
+        assert tk.tokenize_for_index("kiwi", "가 나 다") == ["가", "나", "다"]
+        assert tk.tokenize_for_index("kiwi", "가 나 라") == ["가", "나", "라"]
+        assert calls == ["가 나 다", "가 나 라"]
+        assert tk.token_cache_info() == {"entries": 2, "hits": 1, "misses": 2}
+
+    def test_cache_evicts_least_recently_used(self, monkeypatch):
+        from app.core.rag import tokenizer as tk
+
+        monkeypatch.setitem(tk.TOKENIZERS, "kiwi", lambda text: [text])
+        monkeypatch.setattr(tk, "_kiwi_unavailable", False)
+        monkeypatch.setattr(tk, "TOKEN_CACHE_MAX_ENTRIES", 2)
+        tk.tokenize_for_index("kiwi", "a")
+        tk.tokenize_for_index("kiwi", "b")
+        tk.tokenize_for_index("kiwi", "a")  # a를 최근 사용으로
+        tk.tokenize_for_index("kiwi", "c")  # b가 밀려난다
+        assert tk.token_cache_info()["entries"] == 2
+        before = tk.token_cache_info()["misses"]
+        tk.tokenize_for_index("kiwi", "a")
+        assert tk.token_cache_info()["misses"] == before
+        tk.tokenize_for_index("kiwi", "b")
+        assert tk.token_cache_info()["misses"] == before + 1
+
+    def test_fallback_result_is_not_stored(self, monkeypatch):
+        from app.core.rag import tokenizer as tk
+
+        # 형태소 분석기가 없어 현행 방식으로 대신한 결과는 저장하지 않는다(나중에 설치되면 섞이지 않게).
+        monkeypatch.setattr(tk, "_kiwi_unavailable", True)
+        monkeypatch.setitem(tk.TOKENIZERS, "kiwi", tk.tokenize_for_bm25)
+        tk.tokenize_for_index("kiwi", "배송 추적")
+        assert tk.token_cache_info()["entries"] == 0
