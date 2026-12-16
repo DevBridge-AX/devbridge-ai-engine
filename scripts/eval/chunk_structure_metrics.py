@@ -295,6 +295,37 @@ def merge_git_context_stats(stats_list: list[dict]) -> dict:
     )
 
 
+def document_context_stats(chunks: list[tuple[str, str, str, tuple[str, ...] | None]]) -> dict:
+    """문서 청크의 문맥 보유율을 임베딩 입력 기준으로 셉니다.
+
+    chunks는 (embed_input, content, 문서 제목, section_path 또는 None) 목록입니다.
+    제목은 임베딩 입력에 제목 문자열이 들어 있으면, 경로는 section_path(v2, 비어 있지 않은 것만 대상)의
+    모든 요소가 들어 있으면 보유로 셉니다. v1 청크(section_path 없음)는 제목만 셉니다.
+    """
+    n_title = n_path_applicable = n_path_full = 0
+    embed_chars = content_chars = 0
+    for embed_input, content, title, path in chunks:
+        embed_chars += len(embed_input)
+        content_chars += len(content)
+        if title and title in embed_input:
+            n_title += 1
+        if path:
+            n_path_applicable += 1
+            if all(element in embed_input for element in path):
+                n_path_full += 1
+    n = len(chunks)
+    return {
+        "n_chunks": n,
+        "n_has_title": n_title,
+        "title_rate": n_title / n if n else None,
+        "n_path_applicable": n_path_applicable,
+        "n_has_path": n_path_full,
+        "path_rate": n_path_full / n_path_applicable if n_path_applicable else None,
+        "embed_input_chars": embed_chars,
+        "content_chars": content_chars,
+    }
+
+
 def length_stats(lengths: list[int]) -> dict:
     """길이 목록의 개수, 최소, 중앙값, 최대(비어 있으면 값은 None)."""
     if not lengths:
@@ -310,6 +341,7 @@ def length_stats(lengths: list[int]) -> dict:
 #   block_cut: {"overall": {code, table}, "by_group": {그룹 또는 "-": {code, table}}}
 #   source_match: {"document": {...}, "git_commit": {...}}
 #   git_context: git_context_stats 합산 결과(Git 청크가 없으면 None)
+#   document_context: document_context_stats 결과(문서 청크가 없으면 None)
 #   chunks: {"by_source": {kind: {"n_docs", "n_chunks", "chunk_length", "chunks_per_doc"}}}
 #   docs: 문서별 행(doc_key, source_kind, doc_group, n_chunks, chunk_length, block_cut, source_match, git_context)
 #   cut_blocks: 잘린 블록 목록(doc_key, doc_group, kind, start, length, head)
@@ -384,6 +416,19 @@ def render_structure_markdown(report: dict, verbose: bool = False) -> str:
             f"| {git['n_has_message']} ({_pct(git['message_rate'])}) "
             f"| {git['n_has_file']}/{git['n_file_applicable']} ({_pct(git['file_rate'])}) "
             f"| {git['n_full']} ({_pct(git['full_rate'])}) | {git['n_unlocated']} |",
+        ]
+
+    doc_ctx = report.get("document_context")
+    if doc_ctx is not None:
+        lines += [
+            "",
+            "문서 문맥 보유율 (임베딩 입력 기준)",
+            "",
+            "| 청크 수 | 제목 포함 | 경로 대상(v2) | 경로 전부 포함 | 임베딩 입력 글자 | 원문 글자 |",
+            "|---|---|---|---|---|---|",
+            f"| {doc_ctx['n_chunks']} | {doc_ctx['n_has_title']} ({_pct(doc_ctx['title_rate'])}) "
+            f"| {doc_ctx['n_path_applicable']} | {doc_ctx['n_has_path']} ({_pct(doc_ctx['path_rate'])}) "
+            f"| {doc_ctx['embed_input_chars']} | {doc_ctx['content_chars']} |",
         ]
 
     lines += [

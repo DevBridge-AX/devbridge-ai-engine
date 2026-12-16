@@ -50,13 +50,14 @@ from pathlib import Path
 
 from sqlalchemy import delete, select, update
 
-from app.config import get_settings
+from app.config import effective_chunk_context_mode, get_settings
 from app.core.cache.semantic_cache import get_semantic_cache
 from app.core.embeddings.embedder import embed_texts
 from app.core.metrics import StageTimer, record_metric
 from app.core.rag.bm25_index import get_bm25_manager
 from app.core.rag.chunk_context import content_sha1, generate_chunk_contexts
 from app.core.rag.chunker import chunk_for_ingestion
+from app.core.rag.rule_context import rule_context_for_chunk
 from app.db.models import ChunkSourceType, DocumentChunk, KnowledgeDocument
 from app.db.session import SessionLocal, log_embedding_usage
 from app.db.vector_store import get_vector_store
@@ -205,22 +206,28 @@ async def _run(
         return []
 
     settings = get_settings()
-    context_enabled = settings.chunk_context_enabled
+    context_mode = effective_chunk_context_mode(settings)
+    context_enabled = context_mode != "off"
     contexts: list[str | None] = [None] * len(chunks)
     context_stats = {"llm_calls": 0, "failed": 0, "reused": 0, "retried": 0}
 
     if context_enabled:
         try:
             with timer.measure("context_ms"):
-                # 재인덱싱 재사용 맵과 문서 제목은 기존 행 삭제(store 단계) 전에 읽는다.
-                reuse = _load_context_reuse_map(db, workspace_id, knowledge_document_id)
-                doc_title = _load_doc_title(db, knowledge_document_id)
-                ctx = await generate_chunk_contexts(doc_title, text, chunks, reuse=reuse)
-            contexts = ctx.contexts
-            context_stats = {
-                "llm_calls": ctx.llm_calls, "failed": ctx.failed, "reused": ctx.reused,
-                "retried": ctx.retried,
-            }
+                if context_mode == "rule":
+                    # LLM 호출 없이 문서 제목과 섹션 경로로 문맥을 만든다(제목은 store 단계 전에 읽는다).
+                    doc_title = _load_doc_title(db, knowledge_document_id)
+                    contexts = [rule_context_for_chunk(doc_title, c) for c in chunks]
+                else:
+                    # 재인덱싱 재사용 맵과 문서 제목은 기존 행 삭제(store 단계) 전에 읽는다.
+                    reuse = _load_context_reuse_map(db, workspace_id, knowledge_document_id)
+                    doc_title = _load_doc_title(db, knowledge_document_id)
+                    ctx = await generate_chunk_contexts(doc_title, text, chunks, reuse=reuse)
+                    contexts = ctx.contexts
+                    context_stats = {
+                        "llm_calls": ctx.llm_calls, "failed": ctx.failed, "reused": ctx.reused,
+                        "retried": ctx.retried,
+                    }
         except Exception as exc:
             _record_ingestion_metric(
                 timer, total_start, workspace_id, knowledge_document_id, doc_type,
@@ -228,6 +235,7 @@ async def _run(
                 replacement_ratio=replacement_ratio, embedding_input_chars=None,
                 embedding_provider_tokens=None,
                 result="FAILED", failure_stage="context", error_type=type(exc).__name__,
+                context_mode=context_mode,
                 **chunk_fields,
             )
             raise
@@ -249,7 +257,7 @@ async def _run(
             replacement_ratio=replacement_ratio, embedding_input_chars=embedding_input_chars,
             embedding_provider_tokens=None,
             result="FAILED", failure_stage="embed", error_type=type(exc).__name__,
-            **_context_metric_fields(context_stats),
+            **_context_metric_fields(context_stats), context_mode=context_mode,
             **chunk_fields,
         )
         raise
@@ -287,8 +295,12 @@ async def _run(
                         **chunk.chunk_metadata,
                         "content_sha1": content_sha1(chunk.content),
                         "context": ctx_text,
-                        "context_model": settings.chunk_context_model if ctx_text else None,
+                        "context_model": (
+                            settings.chunk_context_model if ctx_text and context_mode == "llm" else None
+                        ),
                     }
+                    if ctx_text:
+                        chunk_metadata["context_kind"] = context_mode
                 doc_chunk = DocumentChunk(
                     workspace_id=workspace_id,
                     source_type=ChunkSourceType.DOCUMENT,
@@ -332,7 +344,7 @@ async def _run(
             replacement_ratio=replacement_ratio, embedding_input_chars=embedding_input_chars,
             embedding_provider_tokens=getattr(result, "provider_tokens", None),
             result="FAILED", failure_stage="store", error_type=type(exc).__name__,
-            **_context_metric_fields(context_stats),
+            **_context_metric_fields(context_stats), context_mode=context_mode,
             **chunk_fields,
         )
         raise
@@ -348,7 +360,7 @@ async def _run(
         replacement_ratio=replacement_ratio, embedding_input_chars=embedding_input_chars,
         embedding_provider_tokens=embedding_provider_tokens,
         result=result, failure_stage=None, error_type=None,
-        **_context_metric_fields(context_stats),
+        **_context_metric_fields(context_stats), context_mode=context_mode,
         **chunk_fields,
     )
     return old_vector_ids
@@ -455,6 +467,7 @@ def _record_ingestion_metric(
     context_retried: int = 0,
     chunker_version: str | None = None,
     detected_format: str | None = None,
+    context_mode: str | None = None,
 ) -> None:
     """문서 인덱싱 1건의 지표를 기록합니다. 문서 원문은 포함하지 않습니다."""
     total_ms = (time.perf_counter() - total_start) * 1000
@@ -481,6 +494,8 @@ def _record_ingestion_metric(
         "context_reused": context_reused,
         "context_retried": context_retried,
         "context_ms": timer.stages.get("context_ms"),
+        # 청크 문맥 모드(off / llm / rule). 문맥 단계 전에 실패한 기록은 None.
+        "context_mode": context_mode,
         "total_ms": total_ms,
         # 청킹 버전과 판별된 포맷(v1이거나 청크가 없으면 detected_format은 None). 청킹 전 실패면 둘 다 None.
         "chunker_version": chunker_version,

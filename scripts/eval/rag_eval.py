@@ -240,7 +240,7 @@ async def _collect_records(
     """
     import os
 
-    from app.config import get_settings
+    from app.config import effective_chunk_context_mode, get_settings
     from app.core.rag import reranker, retriever
     from app.db.vector_store import get_vector_store
 
@@ -354,7 +354,8 @@ async def _collect_records(
                         ),
                         "top_similarity": max((r["similarity"] for r in retrieved), default=0.0),
                         # 시딩 조건 기록(CHUNK_CONTEXT_ENABLED/CHUNK_CONTEXT_BM25): 파일만 봐도 조건을 알 수 있게 한다.
-                        "chunk_context": bool(get_settings().chunk_context_enabled),
+                        "chunk_context": effective_chunk_context_mode(get_settings()) == "llm",
+                        "chunk_context_mode": effective_chunk_context_mode(get_settings()),
                         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
                         # 필터를 끈 실행만 표시해 기본 실행의 레코드 형태를 유지한다.
                         **({"access_filter": False} if no_access_filter else {}),
@@ -543,11 +544,12 @@ def _render_report(records: list[dict], k: int) -> str:
 
 def _chunk_settings_meta() -> dict:
     """메타 파일에 적는 청킹 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_BM25)."""
-    from app.config import get_settings
+    from app.config import effective_chunk_context_mode, get_settings
 
     settings = get_settings()
     return {
         "chunker_version": settings.chunker_version,
+        "chunk_context_mode": effective_chunk_context_mode(settings),
         "chunk_context_bm25": bool(settings.chunk_context_bm25),
     }
 
