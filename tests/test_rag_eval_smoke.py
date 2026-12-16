@@ -167,7 +167,23 @@ def test_no_access_filter_cli(monkeypatch, tmp_path):
         assert meta["access_filter"] is expected
 
 
-def _flaky_embed(failures: int, status: int = 429):
+def _quota_body(quota_id: str, value: str = "100") -> dict:
+    """임베딩 API의 429 본문 형태(QuotaFailure)를 흉내 낸다."""
+    return {
+        "error": {
+            "code": 429,
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.Help"},
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": quota_id, "quotaValue": value}],
+                },
+            ],
+        }
+    }
+
+
+def _flaky_embed(failures: int, status: int = 429, body: dict | None = None):
     """처음 failures번 호출은 status 응답의 HTTPStatusError를 던지고 이후는 가짜 임베딩에 위임한다."""
     state = {"calls": 0}
 
@@ -175,12 +191,55 @@ def _flaky_embed(failures: int, status: int = 429):
         state["calls"] += 1
         if state["calls"] <= failures:
             request = httpx.Request("POST", "http://embed.test/v1/embeddings")
-            raise httpx.HTTPStatusError(
-                "error", request=request, response=httpx.Response(status, request=request)
+            response = (
+                httpx.Response(status, request=request, json=body)
+                if body is not None
+                else httpx.Response(status, request=request)
             )
+            raise httpx.HTTPStatusError("error", request=request, response=response)
         return await _fake_embed_texts(texts, **kwargs)
 
+    flaky.state = state
     return flaky
+
+
+_PER_MINUTE = "EmbedContentRequestsPerMinutePerUserPerProjectPerModel-FreeTier"
+_PER_DAY = "EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier"
+
+
+def test_quota_info_reads_limit_and_daily_flag():
+    request = httpx.Request("POST", "http://embed.test/v1/embeddings")
+    minute = httpx.Response(429, request=request, json=_quota_body(_PER_MINUTE))
+    day = httpx.Response(429, request=request, json=_quota_body(_PER_DAY, "1000"))
+    assert rag_eval._quota_info(minute) == (f"{_PER_MINUTE}=100", False)
+    assert rag_eval._quota_info(day) == (f"{_PER_DAY}=1000", True)
+    assert rag_eval._quota_info(httpx.Response(429, request=request)) == ("", False)
+    assert rag_eval._quota_info(httpx.Response(429, request=request, json=["x"])) == ("", False)
+
+
+def test_embed_retries_per_minute_quota_is_retried(monkeypatch, records, capsys):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    _patch_embed(monkeypatch, _flaky_embed(1, body=_quota_body(_PER_MINUTE)))
+    stats: dict = {}
+    got = asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=2, seeding_stats=stats))
+    assert got == records
+    assert stats["embed_retry_count"] == 1
+    assert f"[{_PER_MINUTE}=100]" in capsys.readouterr().err
+
+
+def test_embed_retries_daily_quota_is_not_retried(monkeypatch, capsys):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    flaky = _flaky_embed(1, body=_quota_body(_PER_DAY, "1000"))
+    _patch_embed(monkeypatch, flaky)
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=5))
+    # 재시도 여유가 있어도 한 번만 호출하고 멈춘다
+    assert flaky.state["calls"] == 1
+    assert "하루 한도" in capsys.readouterr().err
 
 
 def test_embed_retries_recovers_from_429(monkeypatch, records):

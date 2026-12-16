@@ -126,12 +126,33 @@ def _live_enabled() -> bool:
 _EMBED_RETRY_BASE_SECONDS = 15.0
 
 
+def _quota_info(response) -> tuple[str, bool]:
+    """429 응답 본문에서 걸린 한도를 읽어 (표시 문자열, 하루 한도 여부)를 돌려줍니다.
+
+    본문이 JSON이 아니거나 한도 정보가 없으면 ("", False)입니다. 하루 한도는 몇십 초 기다려도 풀리지 않으므로
+    호출 쪽이 재시도 여부를 가르는 데 씁니다.
+    """
+    try:
+        details = response.json().get("error", {}).get("details", [])
+    except (ValueError, AttributeError):
+        return "", False
+    parts: list[str] = []
+    daily = False
+    for detail in details if isinstance(details, list) else []:
+        for violation in detail.get("violations", []) if isinstance(detail, dict) else []:
+            quota_id = str(violation.get("quotaId", ""))
+            parts.append(f"{quota_id}={violation.get('quotaValue')}")
+            daily = daily or "PerDay" in quota_id
+    return ", ".join(parts), daily
+
+
 @contextlib.contextmanager
 def _embed_retry_patch(embed_retries: int, counter: dict):
     """평가 전용: 임베딩 호출의 429를 백오프 후 재시도하도록 embed_texts를 임시로 감쌉니다.
 
     live 경로가 쓰는 세 곳(retriever, document_ingestion, git_ingestion)의 embed_texts를 호출 시점에 바인딩된
     객체 그대로 감싸고, 종료 시 원래 객체로 복원합니다. 429가 아닌 오류와 재시도 소진 후의 오류는 그대로 다시 던집니다.
+    응답이 하루 한도(quotaId에 PerDay)를 가리키면 기다려도 풀리지 않으므로 재시도하지 않고 바로 던집니다.
     실제 재시도 횟수는 counter["count"]에 누적합니다. embed_retries<=0이면 아무것도 바꾸지 않습니다.
     """
     if embed_retries <= 0:
@@ -149,13 +170,20 @@ def _embed_retry_patch(embed_retries: int, counter: dict):
                 try:
                     return await original(*args, **kwargs)
                 except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code != 429 or attempt >= embed_retries:
+                    if exc.response.status_code != 429:
+                        raise
+                    quota, daily = _quota_info(exc.response)
+                    suffix = f" [{quota}]" if quota else ""
+                    if daily:
+                        print(f"임베딩 429: 하루 한도라 재시도하지 않음{suffix}", file=sys.stderr)
+                        raise
+                    if attempt >= embed_retries:
                         raise
                     wait = min(_EMBED_RETRY_BASE_SECONDS * 2**attempt, 60)
                     attempt += 1
                     counter["count"] = counter.get("count", 0) + 1
                     print(
-                        f"임베딩 429: {wait:g}초 대기 후 재시도 ({attempt}/{embed_retries})",
+                        f"임베딩 429: {wait:g}초 대기 후 재시도 ({attempt}/{embed_retries}){suffix}",
                         file=sys.stderr,
                     )
                     await asyncio.sleep(wait)
