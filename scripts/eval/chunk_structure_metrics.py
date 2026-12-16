@@ -144,13 +144,16 @@ def merge_block_cut_stats(stats_list: list[dict]) -> dict:
     return merged
 
 
-def source_match_stats(source_text: str, chunks: list[tuple[str, int | None, int | None]]) -> dict:
+def source_match_stats(
+    source_text: str, chunks: list[tuple[str, int | None, int | None]], strip: bool = True
+) -> dict:
     """청크가 원문과 어긋나지 않는지 봅니다. chunks는 (content, char_start, char_end) 목록입니다.
 
     chunk_document는 text.strip() 기준으로 오프셋을 기록하므로 stripped = source_text.strip()으로 비교합니다.
+    strip=False면 source_text를 그대로 기준으로 삼습니다(원문 기준 오프셋을 기록하는 청커 v2용).
     (a) content가 stripped의 부분 문자열인가, (b) stripped[char_start:char_end]가 content와 같은가.
     """
-    stripped = source_text.strip()
+    stripped = source_text.strip() if strip else source_text
     n_substring = 0
     n_offset_ok = 0
     failed: list[int] = []
@@ -364,6 +367,10 @@ def render_structure_markdown(report: dict, verbose: bool = False) -> str:
             f"| {kind} | {stats['n_chunks']} | {stats['n_substring']} ({_pct(stats['substring_rate'])}) "
             f"| {stats['n_offset_ok']} ({_pct(stats['offset_rate'])}) |"
         )
+
+    format_counts = report.get("format_counts")
+    if format_counts:
+        lines += ["", "문서 청크 포맷별 개수: " + ", ".join(f"{k}={v}" for k, v in format_counts.items())]
 
     lines += ["", "Git 문맥 보유율 (임베딩 입력 기준)", ""]
     git = report["git_context"]
