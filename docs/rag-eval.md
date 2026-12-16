@@ -122,6 +122,7 @@ PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-YYYYmmd
 
 - 비용: 임베딩만 발생한다. 시드 40문서(청크 단위 임베딩, 약 130청크) + 질의 102건(질의당 1회). LLM 호출은 없다.
 - `--no-access-filter`(`--live` 전용): 모든 케이스를 전체 권한으로 검색한다. 채점은 케이스의 `forbidden_doc_keys` 그대로라 ACL leak 열이 "필터가 없으면 노출되는 케이스 수"가 된다. 메타 파일의 `access_filter`가 `false`로 남는다.
+- `--embed-retries N`(`--live` 전용): 임베딩 호출이 429(요청 제한)로 실패하면 15·30·60초 대기 후 최대 N번 다시 시도한다. 평가 전용이고 앱 경로는 재시도하지 않는다. 재시도할 때마다 응답에 적힌 한도 이름과 값을 출력하고, 하루 한도면 기다려도 풀리지 않으므로 재시도하지 않고 멈춘다. 메타 파일에 `embed_retries`와 실제 재시도 횟수 `embed_retry_count`가 남는다.
 - `--manifest PATH --cases PATH`로 다른 문서 셋·케이스 파일을 지정할 수 있다.
 - `CHUNK_CONTEXT_ENABLED=true`(실행 환경변수)로 시딩하면 청크 문맥 보강 임베딩(`app/core/rag/chunk_context.py`)이 적용된다. 레코드에 `chunk_context`·`chunk_context_bm25` 플래그가 기록된다. 청크 수만큼 문맥 생성 모델 호출이 추가된다.
 - `--rerank`(`--live` 전용, `RERANK_ENABLED=true` 필요): 후보 `RERANK_CANDIDATES`건을 가져와 `app/core/rag/reranker.py`로 재정렬한 결과(`reranked`)를 원래 순서(`retrieved`)와 함께 저장한다. 케이스당 리랭크 모델 호출 1회가 추가된다. `--rerank-interval SEC`는 케이스 간 대기, `--rerank-retries N`은 429(요청 제한) 시 15·30·60초 백오프 재시도 횟수다(평가 전용, 앱 경로는 재시도 없이 fail-open). `--from-cache`는 `reranked`가 있으면 기준선·리랭크·차이 표를 함께 출력한다.
@@ -387,7 +388,7 @@ s023은 정답 문구를 2개에서 1개로 줄였다. 지금 셋에는 정답 �
 - `tests/test_rag_docset_struct.py`의 `test_dataset_frozen`이 건수와 이 값을 고정한다. 문서, 커밋, 케이스 중 하나라도 바꾸면 테스트가 실패한다.
 - 기준선과 최종 측정은 이 값이 같은 실행끼리만 비교한다. 데이터셋을 바꿔야 하면 기준선부터 다시 잰다.
 
-`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `chunker_version`, `chunk_context_bm25`, `top_k`, `rerank`, `access_filter`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
+`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `chunker_version`, `chunk_context_bm25`, `top_k`, `rerank`, `access_filter`, `embed_retries`, `embed_retry_count`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
 
 ### 오프라인 보존율 (이번 변경 기준)
 
@@ -936,3 +937,51 @@ split별(R1): tune 92.7% / 0.771 / 68.3% (41건), holdout 78.9% / 0.620 / 52.6% 
 - 문서 청킹은 "헤더로 나누되 표와 코드 블록은 자르지 않는다"가 방향이다(R2).
 - 청크 문맥 보강(LLM)은 기본 off를 유지한다(R3).
 - 리랭커는 타임아웃과 입력 길이를 조정해 따로 다시 측정한다. 그 전에 후보 개수에 따른 검색 결과 차이(발견 3)를 먼저 잰다.
+
+### 6회차 (접근 제어 필터 끔/켬 비교) - 실험 환경 기준
+
+접근 제어 필터가 없을 때 권한 없는 문서가 얼마나 노출되는지 재고, 필터가 그것을 막는지 확인했다. 대상은 권한 없는 조건 32건(acl_task 21, acl_restricted 11)이다. 같은 케이스를 필터를 켠 실행과 끈 실행(`--no-access-filter`)으로 한 번씩 돌렸다.
+
+- 실행일: 2026-12-16
+- 원본 파일: `data/eval/rag-acl-on-20261216-103513.jsonl`, `data/eval/rag-acl-off-20261216-103707.jsonl` (각 `.meta.json` 포함)
+- 데이터셋: 기존 문서 40건, 케이스 102건. `dataset_sha256` `ac88f782…da74808`, 코드 `d90d2de`
+- 설정: 5회차 R0와 같다(임베딩 `gemini-embedding-2`, taskType 미지정, 하이브리드, top-k 5, 리랭크 없음). 케이스만 80건에서 102건으로 늘었다
+- 호출 경로: 프록시를 거치지 않고 Google 엔드포인트를 직접 호출했다(실행 환경변수 `GEMINI_BASE_URL`, 무료 등급 키)
+- 명령: 켬은 `--live --top-k 5 --embed-retries 6`, 끔은 여기에 `--no-access-filter`를 더했다
+- 비용: 실행당 임베딩 요청 약 140건(시딩 40, 질의 102), 시딩 토큰 23,506
+
+#### 전체 요약
+
+| 지표 | 필터 끔 | 필터 켬 |
+| --- | --- | --- |
+| ACL leak (권한 없는 조건 32건) | 32 | 0 |
+| acl_task (21건) | 21 | 0 |
+| acl_restricted (11건) | 11 | 0 |
+| 금지 문서가 1위인 케이스 | 26 | 0 |
+| 권한 없는 조건의 top similarity 평균 | 0.721 | 0.608 |
+| recall@5 / MRR / hit@1 (채점 61건) | 95.9% / 0.918 / 86.9% | 95.9% / 0.918 / 86.9% |
+
+#### 발견
+
+1. 필터가 없으면 권한 없는 조건 32건 모두에서 금지 문서가 상위 5개 안에 나왔다. 26건은 1위였고, 나머지 6건(r021, r082, r083, r092, r093, r098)은 2위였다. 이 6건의 1위는 정산 계열의 다른 문서였다.
+2. 필터를 켜면 노출은 0건이다. 이때도 검색은 접근 가능한 다른 문서로 5개를 채워 돌려준다. top similarity 평균은 0.608로 코퍼스 밖 질문(0.578)과 비슷한 수준이다. 답이 없는 문서를 근거로 답하지 않게 하는 것은 답변 단계의 그라운딩 판정이 맡는다.
+3. 권한 없는 조건이 아닌 70건은 두 실행의 검색 결과가 같다. 필터는 볼 수 있는 문서의 순위를 바꾸지 않는다.
+4. 켬 실행의 r001~r080은 5회차 R0와 같다(recall@5 95.9%, MRR 0.918, hit@1 86.9%, leak 0, 청크 MRR 0.708, 시딩 토큰 23,506). Google 엔드포인트를 직접 호출해도 프록시를 거친 측정과 같은 결과가 나온다.
+
+#### 요청 제한
+
+- 무료 등급 키의 `gemini-embedding-2`는 분당 요청 100건으로 제한된다(응답의 한도 이름 `EmbedContentRequestsPerMinutePerUserPerProjectPerModel-FreeTier`, 값 100). 토큰 수나 하루 한도에 걸린 것이 아니다.
+- 재시도 없이 돌린 첫 실행은 52초 만에 429로 끝났고 결과 파일이 남지 않았다. `--embed-retries`를 넣은 뒤에는 두 실행 모두 429가 한 번씩 났고, 15초 기다린 뒤 다시 시도해 끝까지 갔다.
+- 이날 보낸 임베딩 요청은 한도 확인용 호출을 합쳐 약 500건이며 하루 한도에는 닿지 않았다. 하루 한도 값은 확인하지 못했다.
+
+#### 한계
+
+- 가상 문서 40건 중 권한이 걸린 문서는 11건이다. 질문은 그 문서의 내용을 직접 묻도록 만들었으므로, 32건 모두 노출된 것은 이 셋의 구성에서 나온 값이다. 실제 질문 분포에서의 노출 비율이 아니다.
+- leak은 케이스의 `forbidden_doc_keys`에 든 문서만 센다. 같은 권한이 걸린 다른 문서가 함께 나온 것은 세지 않았다.
+- 리랭크를 켠 조건은 재지 않았다. 리랭크 모델 `gemini-2.5-flash-lite`가 새로 만든 키에는 제공되지 않는다. 필터는 리랭크 전 검색 단계에서 적용된다.
+
+#### 결론
+
+- 접근 제어 필터는 권한 없는 조건 32건의 노출을 32건에서 0건으로 막았고, 나머지 케이스의 검색 결과는 바꾸지 않았다.
+- 판정 기준 ACL leak = 0을 유지한다.
+- 102건 셋의 회귀 기준은 이 회차의 켬 실행으로 한다. r080까지는 5회차 R0와 같다.
