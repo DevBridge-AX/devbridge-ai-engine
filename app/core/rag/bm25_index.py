@@ -16,10 +16,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.core.rag.tokenizer import tokenize_for_bm25
+from app.core.rag.tokenizer import get_tokenizer
 from app.db.models import DocumentChunk
 
 logger = logging.getLogger(__name__)
+
+
+def _current_tokenizer_name() -> str:
+    # 일부 테스트가 이 속성이 없는 가짜 설정을 쓰므로 getattr로 읽는다.
+    return getattr(get_settings(), "bm25_tokenizer", "current")
 
 
 @dataclass
@@ -28,6 +33,7 @@ class _CachedIndex:
     chunk_ids: list[int]
     created_at: float
     chunk_count: int = field(default=0)
+    tokenizer: str = "current"
 
 
 @dataclass
@@ -65,7 +71,8 @@ class BM25IndexManager:
         if index is None or index.chunk_count == 0:
             return []
 
-        tokens = tokenize_for_bm25(query)
+        # 질의는 인덱스를 만들 때 쓴 토크나이저로 토큰화한다.
+        tokens = get_tokenizer(index.tokenizer)(query)
         if not tokens:
             return []
 
@@ -102,7 +109,8 @@ class BM25IndexManager:
         cached = self._indices.get(workspace_id)
         if cached is not None:
             age = time.monotonic() - cached.created_at
-            if ttl <= 0 or age < ttl:
+            # 설정의 토크나이저가 바뀌었으면 캐시 미스로 보고 다시 만든다(색인·질의 토크나이저 일치 보장).
+            if cached.tokenizer == _current_tokenizer_name() and (ttl <= 0 or age < ttl):
                 return cached
 
         return self._build_index(workspace_id, db)
@@ -113,6 +121,8 @@ class BM25IndexManager:
         # chunk_context_bm25가 켜져 있으면 생성 문맥(chunk_metadata.context)도 색인 텍스트에 포함한다.
         # 꺼져 있으면 현행과 동일하게 content만 읽는다.
         include_context = get_settings().chunk_context_bm25
+        tokenizer_name = _current_tokenizer_name()
+        tokenize = get_tokenizer(tokenizer_name)
         columns = [DocumentChunk.id, DocumentChunk.content]
         if include_context:
             columns.append(DocumentChunk.chunk_metadata)
@@ -129,7 +139,7 @@ class BM25IndexManager:
                 context = row[2].get("context")
                 if context:
                     text = f"{context}\n{text}"
-            tokens = tokenize_for_bm25(text)
+            tokens = tokenize(text)
             if tokens:
                 chunk_ids.append(row[0])
                 corpus.append(tokens)
@@ -144,13 +154,15 @@ class BM25IndexManager:
             chunk_ids=chunk_ids,
             created_at=time.monotonic(),
             chunk_count=len(chunk_ids),
+            tokenizer=tokenizer_name,
         )
         self._indices[workspace_id] = index
 
         logger.info(
-            "BM25 index built: workspace_id=%s, chunks=%d",
+            "BM25 index built: workspace_id=%s, chunks=%d, tokenizer=%s",
             workspace_id,
             len(chunk_ids),
+            tokenizer_name,
         )
         return index
 

@@ -37,6 +37,11 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   케이스는 기본으로 계산·저장하지 않습니다(--include-holdout으로 포함).
 - --fuse-with <캐시>: --bm25-only와 함께 쓰며, --dump-ranks 캐시의 벡터 순위(vector_ranked)에 지금 코드의 BM25 목록을
   병합한 하이브리드 결과(mode=bm25_fused)를 만듭니다. 캐시와 청커 버전이 다르면 오류로 끝납니다.
+- --tokenizer NAME: --bm25-only(--fuse-with 포함)와 함께 쓰며 BM25 토크나이저(current, bigram_all, josa_strip, kiwi)를
+  설정 BM25_TOKENIZER 대신 지정합니다. 레코드와 메타 파일의 bm25_tokenizer에 실제로 쓴 값이 남습니다.
+- --tokenizer-bench: API 없이 단독으로 실행하며, manifest 코퍼스 청크를 순환해 만든 1,000청크와 tune 케이스 질문을
+  순환한 100질의로 토크나이저 네 가지의 색인 구축 시간과 질의 토큰화 시간(평균·p95)을 markdown 표로 출력합니다.
+  kiwi는 모델 로딩(워밍업) 시간을 표 아래에 따로 적습니다. --manifest/--cases/--force-doc-type을 따릅니다.
 - --live 실행 시 결과 jsonl 옆에 <jsonl 이름>.meta.json(doc_type_mode, 데이터셋 sha256, git sha, 시딩 청크 수/임베딩 토큰 등)을
   함께 저장합니다. --dump-ranks를 쓰지 않으면 케이스별 레코드 형태는 바뀌지 않습니다.
 
@@ -49,7 +54,8 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --structure-report [--verbose] [--manifest PATH] [--force-doc-type VALUE]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --bm25-only [--manifest PATH] [--cases PATH] [--top-k N] [--out PATH]
-        [--include-holdout] [--fuse-with data/eval/rag-....jsonl]
+        [--include-holdout] [--fuse-with data/eval/rag-....jsonl] [--tokenizer current|bigram_all|josa_strip|kiwi]
+    PYTHONPATH=. python3 scripts/eval/rag_eval.py --tokenizer-bench [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
 
 자세한 내용은 docs/rag-eval.md 를 참고하세요.
 """
@@ -543,7 +549,7 @@ def _render_report(records: list[dict], k: int) -> str:
 
 
 def _chunk_settings_meta() -> dict:
-    """메타 파일에 적는 청킹 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_BM25)."""
+    """메타 파일에 적는 청킹·색인 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_MODE, CHUNK_CONTEXT_BM25, BM25_TOKENIZER)."""
     from app.config import effective_chunk_context_mode, get_settings
 
     settings = get_settings()
@@ -551,7 +557,15 @@ def _chunk_settings_meta() -> dict:
         "chunker_version": settings.chunker_version,
         "chunk_context_mode": effective_chunk_context_mode(settings),
         "chunk_context_bm25": bool(settings.chunk_context_bm25),
+        "bm25_tokenizer": settings.bm25_tokenizer,
     }
+
+
+def _bm25_tokenizer_name(args) -> str:
+    """--bm25-only에서 실제로 쓰는 토크나이저 이름(--tokenizer가 있으면 그 값, 없으면 설정값)."""
+    from app.config import get_settings
+
+    return args.tokenizer or get_settings().bm25_tokenizer
 
 
 def _write_bm25_meta(out_path: Path, args, corpus_chunks: int, mode: str) -> None:
@@ -563,7 +577,7 @@ def _write_bm25_meta(out_path: Path, args, corpus_chunks: int, mode: str) -> Non
         "cases": str(args.cases),
         "dataset_sha256": dataset_sha256(args.manifest, args.cases),
         "git_sha": _git_sha(),
-        **_chunk_settings_meta(),
+        **{**_chunk_settings_meta(), "bm25_tokenizer": _bm25_tokenizer_name(args)},
         "top_k": args.top_k,
         "rerank": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -603,13 +617,17 @@ def _run_bm25_only(args) -> int:
             print(error, file=sys.stderr)
             return 1
         try:
-            records = rag_bm25_eval.collect_fused_records(cases, entries, corpus, cached, args.top_k)
+            records = rag_bm25_eval.collect_fused_records(
+                cases, entries, corpus, cached, args.top_k, _bm25_tokenizer_name(args)
+            )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
         mode = "bm25_fused"
     else:
-        records = rag_bm25_eval.collect_bm25_records(cases, entries, corpus, args.top_k)
+        records = rag_bm25_eval.collect_bm25_records(
+            cases, entries, corpus, args.top_k, _bm25_tokenizer_name(args)
+        )
         mode = "bm25_only"
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -618,6 +636,49 @@ def _run_bm25_only(args) -> int:
     _write_bm25_meta(out_path, args, len(corpus), mode)
     print(f"수집 완료: {len(records)}건 (mode={mode}) -> {out_path}\n")
     print(_render_report(records, args.top_k))
+    return 0
+
+
+_BENCH_CHUNKS = 1000
+_BENCH_QUERIES = 100
+
+
+def render_tokenizer_bench(rows: list[dict]) -> str:
+    """benchmark_tokenizers 결과를 markdown 표로 만듭니다(색인 구축은 current 대비 배율, kiwi 워밍업은 표 아래 한 줄)."""
+    base = next((r["build_s"] for r in rows if r["name"] == "current"), None)
+    lines = [
+        "| 토큰화 | 색인 구축(s) | current 대비 | 질의 토큰화 평균(ms) | 질의 토큰화 p95(ms) |",
+        "|---|---|---|---|---|",
+    ]
+    for r in rows:
+        ratio = f"{r['build_s'] / base:.1f}x" if base else "-"
+        lines.append(
+            f"| {r['name']} | {r['build_s']:.3f} | {ratio} | {r['query_mean_ms']:.3f} | {r['query_p95_ms']:.3f} |"
+        )
+    for r in rows:
+        if r["name"] == "kiwi":
+            lines.append("")
+            lines.append(f"kiwi 워밍업(모델 로딩 포함 첫 호출): {r['warmup_s']:.2f}s")
+    return "\n".join(lines)
+
+
+def _run_tokenizer_bench(args) -> int:
+    """--tokenizer-bench 실행. 코퍼스 청크 1,000건·tune 질문 100건을 순환해 토크나이저별 시간을 출력합니다."""
+    from itertools import cycle, islice
+
+    from scripts.eval import rag_bm25_eval
+
+    entries = load_manifest(args.manifest)
+    corpus = chunk_corpus(entries, args.force_doc_type)
+    cases = [c for c in load_cases(args.cases) if c.split == "tune"]
+    if not corpus or not cases:
+        print("코퍼스 청크 또는 tune 케이스가 없어 측정할 수 없습니다.", file=sys.stderr)
+        return 1
+    texts = [rag_bm25_eval.bm25_index_text(c) for c in islice(cycle(corpus), _BENCH_CHUNKS)]
+    queries = [c.question for c in islice(cycle(cases), _BENCH_QUERIES)]
+    rows = rag_bm25_eval.benchmark_tokenizers(texts, queries)
+    print(f"청크 {len(texts)}건(코퍼스 {len(corpus)}건 순환), 질의 {len(queries)}건(tune 케이스 {len(cases)}건 순환)\n")
+    print(render_tokenizer_bench(rows))
     return 0
 
 
@@ -712,7 +773,26 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="--bm25-only 시 --dump-ranks 캐시의 벡터 순위에 지금 코드의 BM25 목록을 병합해 하이브리드 결과를 만듭니다.",
     )
+    parser.add_argument(
+        "--tokenizer",
+        choices=["current", "bigram_all", "josa_strip", "kiwi"],
+        default=None,
+        help="--bm25-only 시 BM25 토크나이저를 설정(BM25_TOKENIZER) 대신 지정합니다.",
+    )
+    parser.add_argument(
+        "--tokenizer-bench",
+        action="store_true",
+        help="API 없이 토크나이저 네 가지의 색인 구축·질의 토큰화 시간을 측정해 markdown 표로 출력합니다.",
+    )
     args = parser.parse_args(argv)
+
+    if args.tokenizer_bench:
+        if args.live or args.from_cache or args.bm25_only or args.structure_report or args.preserve_report:
+            parser.error(
+                "--tokenizer-bench는 --live/--from-cache/--bm25-only/--structure-report/--preserve-report와 함께 쓸 수 없습니다."
+            )
+    if args.tokenizer and not args.bm25_only:
+        parser.error("--tokenizer는 --bm25-only와 함께만 사용할 수 있습니다.")
 
     if args.structure_report:
         if args.live or args.from_cache:
@@ -759,6 +839,9 @@ def main(argv: list[str] | None = None) -> int:
         report = structure_report(load_manifest(args.manifest), args.force_doc_type)
         print(render_structure_markdown(report, verbose=args.verbose))
         return 0
+
+    if args.tokenizer_bench:
+        return _run_tokenizer_bench(args)
 
     if args.bm25_only:
         return _run_bm25_only(args)

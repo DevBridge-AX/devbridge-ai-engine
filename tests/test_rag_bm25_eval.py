@@ -15,6 +15,7 @@ import pytest
 from app.config import get_settings
 from app.core.embeddings.embedder import EmbedResult
 from app.core.rag.chunker import chunk_document
+from app.core.rag.tokenizer import tokenize_josa_strip
 from app.db.vector_store import get_vector_store
 from scripts.eval import rag_bm25_eval, rag_eval
 from scripts.eval.rag_docset import (
@@ -145,6 +146,25 @@ def test_search_empty_query_or_corpus():
     assert rag_bm25_eval.search(index, "!!!", 5) == []
     empty = rag_bm25_eval.build_index([])
     assert rag_bm25_eval.search(empty, "alpha", 5) == []
+
+
+def test_build_index_with_josa_strip_finds_chunk_current_misses():
+    corpus = [
+        _chunk("a", 0, "센터 운영 시간 안내"),
+        _chunk("b", 0, "배포 절차 문서"),
+        _chunk("c", 0, "로그 수집 설정"),
+        _chunk("d", 0, "권한 관리 정책"),
+    ]
+    assert rag_bm25_eval.search(rag_bm25_eval.build_index(corpus), "센터의", 5) == []
+    index = rag_bm25_eval.build_index(corpus, tokenizer=tokenize_josa_strip)
+    assert [c.doc_key for c, _ in rag_bm25_eval.search(index, "센터의", 5)] == ["a"]
+
+
+def test_benchmark_tokenizers_returns_row_per_tokenizer():
+    rows = rag_bm25_eval.benchmark_tokenizers(["센터 운영 시간 안내", "retry_backoff_seconds 설정"], ["센터의 운영", "retry"])
+    assert [r["name"] for r in rows] == ["current", "bigram_all", "josa_strip", "kiwi"]
+    for r in rows:
+        assert r["build_s"] > 0 and r["query_mean_ms"] > 0 and r["query_p95_ms"] > 0
 
 
 # ---------------------------------------------------------------------------
@@ -467,3 +487,59 @@ def test_bm25_records_record_settings(struct_entries, struct_cases, chunker_v2, 
     corpus = chunk_corpus(struct_entries)
     records = rag_bm25_eval.collect_bm25_records(struct_cases[:3], struct_entries, corpus, _TOP_K)
     assert all(r["chunker_version"] == "v2" and r["chunk_context_bm25"] is True for r in records)
+
+
+# ---------------------------------------------------------------------------
+# --tokenizer / --tokenizer-bench
+# ---------------------------------------------------------------------------
+
+
+def test_tokenizer_option_requires_bm25_only():
+    with pytest.raises(SystemExit):
+        _run_main(["--tokenizer", "josa_strip"])
+    with pytest.raises(SystemExit):
+        _run_main(["--from-cache", "x.jsonl", "--tokenizer", "josa_strip"])
+
+
+def test_bm25_only_default_tokenizer_recorded(tmp_path):
+    out = tmp_path / "bm25.jsonl"
+    assert _run_main(_struct_args("--out", str(out))) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["bm25_tokenizer"] == "current"
+    assert all(r["bm25_tokenizer"] == "current" for r in rag_eval.load_cache(out))
+
+
+def test_bm25_only_tokenizer_override_in_meta_and_records(tmp_path):
+    out = tmp_path / "bm25.jsonl"
+    assert _run_main(_struct_args("--tokenizer", "josa_strip", "--out", str(out))) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["bm25_tokenizer"] == "josa_strip"
+    records = rag_eval.load_cache(out)
+    assert records and all(r["bm25_tokenizer"] == "josa_strip" for r in records)
+
+
+def test_fuse_with_tokenizer_override(dump_records, struct_corpus, tmp_path):
+    cache = _save_dump_cache(tmp_path, dump_records, len(struct_corpus))
+    out = tmp_path / "fused.jsonl"
+    assert _run_main(_struct_args("--fuse-with", str(cache), "--include-holdout", "--tokenizer", "bigram_all",
+                                  "--out", str(out))) == 0
+    assert all(r["bm25_tokenizer"] == "bigram_all" for r in rag_eval.load_cache(out))
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["bm25_tokenizer"] == "bigram_all"
+
+
+@pytest.mark.parametrize("extra", [["--live"], ["--from-cache", "x.jsonl"], ["--bm25-only"], ["--structure-report"],
+                                   ["--preserve-report"]])
+def test_tokenizer_bench_conflicting_options(extra):
+    with pytest.raises(SystemExit):
+        _run_main(["--tokenizer-bench", *extra])
+
+
+def test_tokenizer_bench_prints_table(capsys):
+    code = _run_main(["--tokenizer-bench", "--manifest", str(STRUCT_MANIFEST), "--cases", str(STRUCT_CASES)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "| 토큰화 | 색인 구축(s) | current 대비 | 질의 토큰화 평균(ms) | 질의 토큰화 p95(ms) |" in out
+    for name in ("current", "bigram_all", "josa_strip", "kiwi"):
+        assert f"| {name} |" in out
+    assert "kiwi 워밍업" in out
