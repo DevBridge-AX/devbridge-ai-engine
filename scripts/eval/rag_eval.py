@@ -659,6 +659,10 @@ def render_tokenizer_bench(rows: list[dict]) -> str:
         if r["name"] == "kiwi":
             lines.append("")
             lines.append(f"kiwi 워밍업(모델 로딩 포함 첫 호출): {r['warmup_s']:.2f}s")
+    for r in rows:
+        if r.get("rebuild_s") is not None:
+            ratio = f" (current 대비 {r['rebuild_s'] / base:.1f}x)" if base else ""
+            lines.append(f"{r['name']} 토큰 재사용 후 색인 재구축: {r['rebuild_s']:.3f}s{ratio}")
     return "\n".join(lines)
 
 

@@ -18,7 +18,14 @@ from dataclasses import dataclass
 from rank_bm25 import BM25Okapi
 
 from app.config import get_settings
-from app.core.rag.tokenizer import TOKENIZERS, Tokenizer, get_tokenizer
+from app.core.rag.tokenizer import (
+    TOKEN_CACHE_TOKENIZERS,
+    TOKENIZERS,
+    Tokenizer,
+    clear_token_cache,
+    get_tokenizer,
+    tokenize_for_index,
+)
 from scripts.eval.rag_docset import CorpusChunk, DocEntry, RagCase, bm25_index_text, doc_group_of
 from scripts.eval.rag_eval_metrics import substring_hits_for_chunk
 from scripts.eval.rag_pool_sim import _OVERFETCH_FACTOR, fuse
@@ -240,7 +247,7 @@ def benchmark_tokenizers(chunk_texts: list[str], queries: list[str]) -> list[dic
     """토크나이저별 색인 구축 시간(청크 전체 토큰화 + BM25Okapi)과 질의 토큰화 시간을 잽니다.
 
     kiwi는 첫 호출이 모델을 불러오므로 측정 전에 한 번 호출해 두고 그 시간을 warmup_s에 담습니다(나머지는 0).
-    반환 행: name, build_s, query_mean_ms, query_p95_ms, warmup_s.
+    반환 행: name, build_s, query_mean_ms, query_p95_ms, warmup_s, rebuild_s(토큰 재사용 대상만, 아니면 None).
     """
     rows = []
     for name, tokenize in TOKENIZERS.items():
@@ -254,6 +261,17 @@ def benchmark_tokenizers(chunk_texts: list[str], queries: list[str]) -> list[dic
         if corpus:
             BM25Okapi(corpus)
         build_s = time.perf_counter() - start
+        # 토큰 재사용 대상이면 색인 경로로 두 번 구축해 두 번째(재사용) 시간을 잰다. 대상이 아니면 None.
+        rebuild_s = None
+        if name in TOKEN_CACHE_TOKENIZERS:
+            clear_token_cache()
+            for _ in range(2):
+                start = time.perf_counter()
+                corpus = [t for t in (tokenize_for_index(name, text) for text in chunk_texts) if t]
+                if corpus:
+                    BM25Okapi(corpus)
+                rebuild_s = time.perf_counter() - start
+            clear_token_cache()
         per_query = []
         for query in queries:
             start = time.perf_counter()
@@ -268,6 +286,7 @@ def benchmark_tokenizers(chunk_texts: list[str], queries: list[str]) -> list[dic
                 "query_mean_ms": statistics.fmean(per_query) if per_query else 0.0,
                 "query_p95_ms": p95,
                 "warmup_s": warmup,
+                "rebuild_s": rebuild_s,
             }
         )
     return rows
