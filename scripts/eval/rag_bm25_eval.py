@@ -11,12 +11,14 @@ BM25 단독 평가와 저장된 벡터 순위와의 오프라인 병합 (DB·네
 운영 경로(app/core/rag/bm25_index.py의 BM25IndexManager)와 같은 순위를 내는지는 tests/test_rag_bm25_eval.py가 확인합니다.
 """
 
+import statistics
+import time
 from dataclasses import dataclass
 
 from rank_bm25 import BM25Okapi
 
 from app.config import get_settings
-from app.core.rag.tokenizer import tokenize_for_bm25
+from app.core.rag.tokenizer import TOKENIZERS, Tokenizer, get_tokenizer
 from scripts.eval.rag_docset import CorpusChunk, DocEntry, RagCase, bm25_index_text, doc_group_of
 from scripts.eval.rag_eval_metrics import substring_hits_for_chunk
 from scripts.eval.rag_pool_sim import _OVERFETCH_FACTOR, fuse
@@ -31,25 +33,30 @@ ACL_ERROR = (
 class Bm25Index:
     bm25: BM25Okapi | None
     chunks: list[CorpusChunk]
+    tokenizer: Tokenizer | None = None  # 색인에 쓴 토크나이저. 질의도 같은 것으로 토큰화한다.
 
 
-def build_index(corpus: list[CorpusChunk]) -> Bm25Index:
-    """BM25IndexManager._build_index와 같게 토큰이 없는 청크를 빼고 코퍼스 순서대로 BM25Okapi를 만듭니다."""
+def build_index(corpus: list[CorpusChunk], tokenizer: Tokenizer | None = None) -> Bm25Index:
+    """BM25IndexManager._build_index와 같게 토큰이 없는 청크를 빼고 코퍼스 순서대로 BM25Okapi를 만듭니다.
+
+    tokenizer가 None이면 설정(BM25_TOKENIZER)의 토크나이저를 씁니다.
+    """
+    tokenize = tokenizer or get_tokenizer()
     chunks: list[CorpusChunk] = []
     tokens: list[list[str]] = []
     for chunk in corpus:
-        toks = tokenize_for_bm25(bm25_index_text(chunk))
+        toks = tokenize(bm25_index_text(chunk))
         if toks:
             chunks.append(chunk)
             tokens.append(toks)
-    return Bm25Index(BM25Okapi(tokens) if tokens else None, chunks)
+    return Bm25Index(BM25Okapi(tokens) if tokens else None, chunks, tokenize)
 
 
 def search(index: Bm25Index, query: str, top_k: int) -> list[tuple[CorpusChunk, float]]:
     """BM25IndexManager.search와 같습니다. 토큰이 없으면 빈 목록, 점수 내림차순(동점은 코퍼스 순서), 점수 0 이하 제외."""
     if index.bm25 is None:
         return []
-    tokens = tokenize_for_bm25(query)
+    tokens = (index.tokenizer or get_tokenizer())(query)
     if not tokens:
         return []
     scores = index.bm25.get_scores(tokens)
@@ -82,7 +89,9 @@ def _case_doc_group(case: RagCase, group_of_key: dict[str, str | None]) -> str |
     return next(iter(groups))
 
 
-def _record(case: RagCase, group_of_key: dict[str, str | None], items: list[dict], mode: str, **extra) -> dict:
+def _record(
+    case: RagCase, group_of_key: dict[str, str | None], items: list[dict], mode: str, tokenizer_name: str, **extra
+) -> dict:
     """_collect_records가 만드는 레코드와 같은 필드를 갖는 레코드를 만듭니다(mode 등을 추가)."""
     return {
         "id": case.id,
@@ -102,16 +111,29 @@ def _record(case: RagCase, group_of_key: dict[str, str | None], items: list[dict
         "chunk_context": False,
         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
         "chunker_version": get_settings().chunker_version,
+        "bm25_tokenizer": tokenizer_name,
         "mode": mode,
         **extra,
     }
 
 
+def _tokenizer_name(tokenizer_name: str | None) -> str:
+    return tokenizer_name or getattr(get_settings(), "bm25_tokenizer", "current")
+
+
 def collect_bm25_records(
-    cases: list[RagCase], entries: list[DocEntry], corpus: list[CorpusChunk], top_k: int
+    cases: list[RagCase],
+    entries: list[DocEntry],
+    corpus: list[CorpusChunk],
+    top_k: int,
+    tokenizer_name: str | None = None,
 ) -> list[dict]:
-    """케이스마다 BM25 상위 top_k건을 검색해 --live 레코드와 같은 형식으로 반환합니다(similarity는 BM25 점수)."""
-    index = build_index(corpus)
+    """케이스마다 BM25 상위 top_k건을 검색해 --live 레코드와 같은 형식으로 반환합니다(similarity는 BM25 점수).
+
+    tokenizer_name은 TOKENIZERS의 이름이며 None이면 설정값을 씁니다.
+    """
+    name = _tokenizer_name(tokenizer_name)
+    index = build_index(corpus, get_tokenizer(name))
     group_of_key = {e.doc_key: doc_group_of(e) for e in entries}
     records = []
     for case in cases:
@@ -128,7 +150,7 @@ def collect_bm25_records(
                     "chunk_index": chunk.chunk_index,
                 }
             )
-        records.append(_record(case, group_of_key, items, "bm25_only"))
+        records.append(_record(case, group_of_key, items, "bm25_only", name))
     return records
 
 
@@ -163,6 +185,7 @@ def collect_fused_records(
     corpus: list[CorpusChunk],
     cached: list[dict],
     top_k: int,
+    tokenizer_name: str | None = None,
 ) -> list[dict]:
     """캐시의 벡터 순위에 지금 코드의 BM25 목록을 병합한 하이브리드 레코드를 반환합니다.
 
@@ -174,7 +197,8 @@ def collect_fused_records(
     missing = [c.id for c in cases if c.id not in by_id]
     if missing:
         raise ValueError(f"캐시에 없는 케이스가 있습니다: {', '.join(missing[:5])}{' ...' if len(missing) > 5 else ''}")
-    index = build_index(corpus)
+    name = _tokenizer_name(tokenizer_name)
+    index = build_index(corpus, get_tokenizer(name))
     content_of = {(c.doc_key, c.chunk_index): c.content for c in corpus}
     group_of_key = {e.doc_key: doc_group_of(e) for e in entries}
     records = []
@@ -208,5 +232,42 @@ def collect_fused_records(
             for rank, (chunk, _score) in enumerate(search(index, case.question, pool))
         ]
         items = fuse(vector, bm25, pool=pool, top_k=retrieve_k)
-        records.append(_record(case, group_of_key, items, "bm25_fused", retrieve_k=retrieve_k))
+        records.append(_record(case, group_of_key, items, "bm25_fused", name, retrieve_k=retrieve_k))
     return records
+
+
+def benchmark_tokenizers(chunk_texts: list[str], queries: list[str]) -> list[dict]:
+    """토크나이저별 색인 구축 시간(청크 전체 토큰화 + BM25Okapi)과 질의 토큰화 시간을 잽니다.
+
+    kiwi는 첫 호출이 모델을 불러오므로 측정 전에 한 번 호출해 두고 그 시간을 warmup_s에 담습니다(나머지는 0).
+    반환 행: name, build_s, query_mean_ms, query_p95_ms, warmup_s.
+    """
+    rows = []
+    for name, tokenize in TOKENIZERS.items():
+        warmup = 0.0
+        if name == "kiwi":
+            start = time.perf_counter()
+            tokenize("워밍업")
+            warmup = time.perf_counter() - start
+        start = time.perf_counter()
+        corpus = [t for t in (tokenize(text) for text in chunk_texts) if t]
+        if corpus:
+            BM25Okapi(corpus)
+        build_s = time.perf_counter() - start
+        per_query = []
+        for query in queries:
+            start = time.perf_counter()
+            tokenize(query)
+            per_query.append((time.perf_counter() - start) * 1000)
+        per_query.sort()
+        p95 = per_query[min(len(per_query) - 1, int(len(per_query) * 0.95))] if per_query else 0.0
+        rows.append(
+            {
+                "name": name,
+                "build_s": build_s,
+                "query_mean_ms": statistics.fmean(per_query) if per_query else 0.0,
+                "query_p95_ms": p95,
+                "warmup_s": warmup,
+            }
+        )
+    return rows
