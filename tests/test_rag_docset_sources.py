@@ -270,13 +270,13 @@ def test_seed_force_doc_type_reaches_pipeline(monkeypatch, tiny_set, tmp_path, f
     (tmp_path / "work").mkdir()
     _patch_embed(monkeypatch)
     seen: list[str] = []
-    real = document_ingestion.chunk_document
+    real = document_ingestion.chunk_for_ingestion
 
-    def spy(text, doc_type="text"):
+    def spy(text, *, file_path=None, doc_type="text", chunker_version=None):
         seen.append(doc_type)
-        return real(text, doc_type)
+        return real(text, file_path=file_path, doc_type=doc_type, chunker_version=chunker_version)
 
-    monkeypatch.setattr(document_ingestion, "chunk_document", spy)
+    monkeypatch.setattr(document_ingestion, "chunk_for_ingestion", spy)
     db, _, _ = _seed(tiny_set, tmp_path, force_doc_type=force)
     db.close()
     assert seen == [expected["spec"], expected["memo"]]

@@ -24,7 +24,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
-from app.core.rag.chunker import TEXT_CHUNK_SIZE, chunk_document
+from app.core.rag.chunker import TEXT_CHUNK_SIZE, chunk_for_ingestion
 from app.core.rag.retriever import AccessFilter
 from app.schemas.ingestion import CommitData
 from scripts.eval import chunk_structure_metrics as csm
@@ -353,6 +353,9 @@ class CorpusChunk:
     embed_input: str
     # 청크 문맥(chunk_metadata["context"]). CHUNKER_VERSION=v2의 Git 청크(첫 청크 제외)만 값이 있습니다.
     context: str | None = None
+    # 청크 메타데이터의 format / chunker_version (v1 청크에는 없어 None).
+    fmt: str | None = None
+    chunker_version: str | None = None
 
 
 def bm25_index_text(chunk: CorpusChunk) -> str:
@@ -373,7 +376,7 @@ def chunk_corpus(
 ) -> list[CorpusChunk]:
     """시딩과 같은 순서(문서 manifest 순 -> 커밋 manifest 순, 각 소스 안에서는 청크 순서)로 코퍼스를 청킹합니다.
 
-    문서는 _doc_type_for()로 chunk_document를, 커밋은 운영과 같은 git_ingestion.chunk_commit을 호출합니다
+    문서는 _doc_type_for()와 파일 경로로 chunk_for_ingestion(운영 인덱싱과 같은 진입점)을, 커밋은 운영과 같은 git_ingestion.chunk_commit을 호출합니다
     (CHUNKER_VERSION 설정을 따름). texts를 주면 원문을 다시 읽지 않습니다.
     """
     from app.pipelines import git_ingestion
@@ -390,7 +393,11 @@ def chunk_corpus(
                 chunks = git_ingestion.chunk_commit(commits[entry.doc_key], texts[entry.doc_key])
                 embed_inputs = git_ingestion.build_git_embed_inputs(chunks)
             else:
-                chunks = chunk_document(texts[entry.doc_key], _doc_type_for(entry, force_doc_type))
+                chunks = chunk_for_ingestion(
+                    texts[entry.doc_key],
+                    file_path=str(entry.path),
+                    doc_type=_doc_type_for(entry, force_doc_type),
+                )
                 embed_inputs = [chunk.content for chunk in chunks]
             for chunk, embed_input in zip(chunks, embed_inputs):
                 meta = chunk.chunk_metadata
@@ -405,6 +412,8 @@ def chunk_corpus(
                         char_end=meta.get("char_end"),
                         embed_input=embed_input,
                         context=meta.get("context") or None,
+                        fmt=meta.get("format"),
+                        chunker_version=meta.get("chunker_version"),
                     )
                 )
     return corpus
@@ -477,6 +486,15 @@ def preserve_report(
     }
 
 
+def _format_counts(corpus: list[CorpusChunk]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for chunk in corpus:
+        if chunk.source_kind == "document":
+            key = chunk.fmt or "v1"
+            counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def structure_report(entries: list[DocEntry], force_doc_type: str | None = None) -> dict:
     """API 없이 청크 구조 지표를 계산합니다(형식은 chunk_structure_metrics.render_structure_markdown 참고).
 
@@ -504,7 +522,14 @@ def structure_report(entries: list[DocEntry], force_doc_type: str | None = None)
                 "doc_group": doc_group_of(entry),
                 "n_chunks": len(chunks),
                 "chunk_length": csm.length_stats([len(c.content) for c in chunks]),
-                "source_match": csm.source_match_stats(text, [(c.content, c.char_start, c.char_end) for c in chunks]),
+                # v2 청크의 오프셋은 입력 원문 기준이라 strip 없이 비교한다(v1은 strip된 텍스트 기준).
+                "source_match": csm.source_match_stats(
+                    text,
+                    [(c.content, c.char_start, c.char_end) for c in chunks],
+                    strip=not (
+                        source_kind == "document" and chunks and all(c.chunker_version == "v2" for c in chunks)
+                    ),
+                ),
                 "block_cut": None,
                 "git_context": None,
             }
@@ -563,6 +588,8 @@ def structure_report(entries: list[DocEntry], force_doc_type: str | None = None)
         },
         "git_context": csm.merge_git_context_stats([r["git_context"] for r in git_rows]) if git_rows else None,
         "chunks": {"by_source": chunk_stats},
+        # 문서 청크의 포맷별 개수(format 메타데이터가 없는 v1 청크는 "v1").
+        "format_counts": _format_counts(corpus),
         "docs": docs,
         "cut_blocks": cut_blocks,
     }

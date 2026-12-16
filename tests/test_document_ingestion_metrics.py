@@ -89,6 +89,8 @@ class TestSuccessPath:
         assert record["file_bytes"] > 0
         assert record["embedding_input_chars"] > 0
         assert record["embedding_provider_tokens"] == record["chunk_count"] * 3
+        assert record["chunker_version"] == "v1"
+        assert record["detected_format"] is None
         for key in ("read_ms", "chunk_ms", "embed_ms", "store_ms", "total_ms"):
             assert record[key] is not None
             assert record[key] >= 0
@@ -96,6 +98,27 @@ class TestSuccessPath:
         raw = json.dumps(record, ensure_ascii=False)
         assert "제목" not in raw
         assert "단락" not in raw
+
+
+class TestChunkerVersionFields:
+
+    def test_v2_markdown_file_uses_markdown_splitter(self, db, patched_success, monkeypatch, metrics_tmp_dir):
+        import asyncio
+
+        from app.core.rag import chunker
+
+        monkeypatch.setattr(chunker, "get_settings", lambda: SimpleNamespace(chunker_version="v2"))
+        asyncio.run(document_ingestion._run(db, "ws-1", "doc-1", patched_success, "SPEC"))
+
+        record = _read_records(metrics_tmp_dir)[0]
+        assert record["result"] == "COMPLETED"
+        assert record["chunker_version"] == "v2"
+        assert record["detected_format"] == "markdown"
+        rows = db.query(DocumentChunk).order_by(DocumentChunk.id).all()
+        assert rows
+        assert all(r.chunk_metadata["format"] == "markdown" for r in rows)
+        assert rows[0].chunk_metadata["section_path"] == ["제목"]
+        assert rows[0].content == rows[0].content.strip()
 
 
 class TestEmptyPath:

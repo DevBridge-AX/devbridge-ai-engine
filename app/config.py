@@ -143,7 +143,8 @@ class Settings(BaseSettings):
     # True면 BM25 색인에도 chunk_metadata.context를 앞에 붙인다(기본은 content만)
     chunk_context_bm25: bool = False
     # 청커 버전. v2면 Git 커밋을 파일 경계(hunk 단위)로 나누고 청크마다 커밋·파일 문맥을 임베딩 입력 앞에 붙인다.
-    # 기본 v1은 기존 동작(슬라이딩 윈도우)을 그대로 유지한다.
+    # 문서는 포맷을 판별해 마크다운은 헤더 섹션·표·코드 블록 경계로, 일반 텍스트는 원문의 연속 구간으로 나눈다.
+    # 기본 v1은 기존 동작을 그대로 유지한다.
     chunker_version: Literal["v1", "v2"] = "v1"
     # 문맥 생성 호출이 429를 받았을 때 백오프(15·30·60초) 재시도 최대 횟수
     chunk_context_max_retries: int = Field(3, ge=0)

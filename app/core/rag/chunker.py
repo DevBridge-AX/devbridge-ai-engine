@@ -14,6 +14,8 @@ doc_type별 의미 단위 분할 전략:
 import re
 from dataclasses import dataclass
 
+from app.config import get_settings
+
 TEXT_CHUNK_SIZE = 1500
 TEXT_OVERLAP = 200
 
@@ -70,6 +72,39 @@ def chunk_document(text: str, doc_type: str = "text") -> list[Chunk]:
 
     segments = _split_text(text)
     return _segments_to_chunks(text, segments, TEXT_CHUNK_SIZE, TEXT_OVERLAP)
+
+
+def chunk_for_ingestion(
+    text: str,
+    *,
+    file_path: str | None = None,
+    doc_type: str = "text",
+    chunker_version: str | None = None,
+) -> list[Chunk]:
+    """문서 인덱싱·평가의 공통 청킹 진입점입니다.
+
+    chunker_version(인자, 없으면 설정 CHUNKER_VERSION)이 v1이면 chunk_document와 같고(메타데이터 추가 없음),
+    v2면 detect_format으로 포맷을 판별해 마크다운/텍스트는 v2 분할을, 그 외 포맷은 v1 분할을 쓰되
+    모든 청크의 chunk_metadata에 chunker_version="v2"와 format(판별된 포맷)을 기록합니다.
+    """
+    if chunker_version is None:
+        chunker_version = getattr(get_settings(), "chunker_version", "v1")
+    if chunker_version != "v2":
+        return chunk_document(text, doc_type)
+
+    from app.core.rag.format_detect import detect_format
+    from app.core.rag.md_chunker import chunk_markdown_v2, chunk_text_v2
+
+    fmt = detect_format(file_path, text, doc_type)
+    if fmt == "markdown":
+        return chunk_markdown_v2(text)
+    if fmt == "text":
+        return chunk_text_v2(text)
+    chunks = chunk_document(text, fmt)
+    for chunk in chunks:
+        chunk.chunk_metadata["chunker_version"] = "v2"
+        chunk.chunk_metadata["format"] = fmt
+    return chunks
 
 
 # ---------------------------------------------------------------------------

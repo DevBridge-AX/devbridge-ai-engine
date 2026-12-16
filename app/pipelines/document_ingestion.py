@@ -56,7 +56,7 @@ from app.core.embeddings.embedder import embed_texts
 from app.core.metrics import StageTimer, record_metric
 from app.core.rag.bm25_index import get_bm25_manager
 from app.core.rag.chunk_context import content_sha1, generate_chunk_contexts
-from app.core.rag.chunker import chunk_document
+from app.core.rag.chunker import chunk_for_ingestion
 from app.db.models import ChunkSourceType, DocumentChunk, KnowledgeDocument
 from app.db.session import SessionLocal, log_embedding_usage
 from app.db.vector_store import get_vector_store
@@ -179,7 +179,7 @@ async def _run(
 
     try:
         with timer.measure("chunk_ms"):
-            chunks = chunk_document(text, doc_type)
+            chunks = chunk_for_ingestion(text, file_path=file_path, doc_type=doc_type)
     except Exception as exc:
         _record_ingestion_metric(
             timer, total_start, workspace_id, knowledge_document_id, doc_type,
@@ -190,6 +190,8 @@ async def _run(
         )
         raise
 
+    chunk_fields = _chunk_metric_fields(chunks)
+
     if not chunks:
         logger.warning("document_ingestion: no chunks produced for id=%s", knowledge_document_id)
         _record_ingestion_metric(
@@ -198,6 +200,7 @@ async def _run(
             replacement_ratio=replacement_ratio, embedding_input_chars=None,
             embedding_provider_tokens=None,
             result="EMPTY", failure_stage=None, error_type=None,
+            **chunk_fields,
         )
         return []
 
@@ -225,6 +228,7 @@ async def _run(
                 replacement_ratio=replacement_ratio, embedding_input_chars=None,
                 embedding_provider_tokens=None,
                 result="FAILED", failure_stage="context", error_type=type(exc).__name__,
+                **chunk_fields,
             )
             raise
 
@@ -246,6 +250,7 @@ async def _run(
             embedding_provider_tokens=None,
             result="FAILED", failure_stage="embed", error_type=type(exc).__name__,
             **_context_metric_fields(context_stats),
+            **chunk_fields,
         )
         raise
 
@@ -328,6 +333,7 @@ async def _run(
             embedding_provider_tokens=getattr(result, "provider_tokens", None),
             result="FAILED", failure_stage="store", error_type=type(exc).__name__,
             **_context_metric_fields(context_stats),
+            **chunk_fields,
         )
         raise
 
@@ -343,6 +349,7 @@ async def _run(
         embedding_provider_tokens=embedding_provider_tokens,
         result=result, failure_stage=None, error_type=None,
         **_context_metric_fields(context_stats),
+        **chunk_fields,
     )
     return old_vector_ids
 
@@ -373,6 +380,18 @@ def _load_doc_title(db, knowledge_document_id: str) -> str:
         logger.warning("document_ingestion: doc title lookup failed", exc_info=True)
         return ""
     return title or ""
+
+
+def _chunk_metric_fields(chunks) -> dict:
+    """청킹 결과에서 메트릭용 chunker_version/detected_format을 뽑습니다(v1이거나 청크가 없으면 detected_format None)."""
+    if chunks:
+        meta = chunks[0].chunk_metadata
+        return {
+            "chunker_version": meta.get("chunker_version", "v1"),
+            "detected_format": meta.get("format"),
+        }
+    version = getattr(get_settings(), "chunker_version", "v1")
+    return {"chunker_version": "v2" if version == "v2" else "v1", "detected_format": None}
 
 
 def _context_metric_fields(stats: dict) -> dict:
@@ -434,6 +453,8 @@ def _record_ingestion_metric(
     context_failed: int = 0,
     context_reused: int = 0,
     context_retried: int = 0,
+    chunker_version: str | None = None,
+    detected_format: str | None = None,
 ) -> None:
     """문서 인덱싱 1건의 지표를 기록합니다. 문서 원문은 포함하지 않습니다."""
     total_ms = (time.perf_counter() - total_start) * 1000
@@ -461,6 +482,9 @@ def _record_ingestion_metric(
         "context_retried": context_retried,
         "context_ms": timer.stages.get("context_ms"),
         "total_ms": total_ms,
+        # 청킹 버전과 판별된 포맷(v1이거나 청크가 없으면 detected_format은 None). 청킹 전 실패면 둘 다 None.
+        "chunker_version": chunker_version,
+        "detected_format": detected_format,
         "result": result,
         "failure_stage": failure_stage,
         "error_type": error_type,
