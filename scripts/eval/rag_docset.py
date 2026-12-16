@@ -23,9 +23,10 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import get_settings
+from app.config import effective_chunk_context_mode, get_settings
 from app.core.rag.chunker import TEXT_CHUNK_SIZE, chunk_for_ingestion
 from app.core.rag.retriever import AccessFilter
+from app.core.rag.rule_context import rule_context_for_chunk
 from app.schemas.ingestion import CommitData
 from scripts.eval import chunk_structure_metrics as csm
 
@@ -349,13 +350,16 @@ class CorpusChunk:
     char_start: int | None
     char_end: int | None
     # 임베딩에 들어가는 텍스트. Git 청크는 운영과 같은 build_git_embed_inputs(app/pipelines/git_ingestion.py)로 만들고,
-    # 문서 청크는 청크 문맥 기능이 꺼져 있어 content 그대로입니다.
+    # 문서 청크는 운영과 같이 CHUNK_CONTEXT_MODE=rule이면 "규칙 문맥\n\ncontent", 아니면 content 그대로입니다(llm 문맥은 오프라인 재현 불가).
     embed_input: str
-    # 청크 문맥(chunk_metadata["context"]). CHUNKER_VERSION=v2의 Git 청크(첫 청크 제외)만 값이 있습니다.
+    # 청크 문맥(chunk_metadata["context"]). CHUNKER_VERSION=v2의 Git 청크(첫 청크 제외)와 CHUNK_CONTEXT_MODE=rule의 문서 청크에 값이 있습니다.
     context: str | None = None
     # 청크 메타데이터의 format / chunker_version (v1 청크에는 없어 None).
     fmt: str | None = None
     chunker_version: str | None = None
+    # 문서 청크의 섹션 경로(v2만, v1은 None)와 문서 제목(시딩이 KnowledgeDocument.title로 저장하는 entry.title).
+    section_path: tuple[str, ...] | None = None
+    doc_title: str = ""
 
 
 def bm25_index_text(chunk: CorpusChunk) -> str:
@@ -384,6 +388,7 @@ def chunk_corpus(
     if texts is None:
         texts = source_texts(entries)
     commits = resolve_commits(entries)
+    rule_mode = effective_chunk_context_mode(get_settings()) == "rule"
     corpus: list[CorpusChunk] = []
     for source_kind in ("document", "git_commit"):
         for entry in entries:
@@ -392,14 +397,21 @@ def chunk_corpus(
             if source_kind == "git_commit":
                 chunks = git_ingestion.chunk_commit(commits[entry.doc_key], texts[entry.doc_key])
                 embed_inputs = git_ingestion.build_git_embed_inputs(chunks)
+                doc_contexts: list[str | None] = [None] * len(chunks)
             else:
                 chunks = chunk_for_ingestion(
                     texts[entry.doc_key],
                     file_path=str(entry.path),
                     doc_type=_doc_type_for(entry, force_doc_type),
                 )
-                embed_inputs = [chunk.content for chunk in chunks]
-            for chunk, embed_input in zip(chunks, embed_inputs):
+                if rule_mode:
+                    # 운영 _run과 같은 규칙 문맥(제목은 시딩이 저장하는 entry.title).
+                    doc_contexts = [rule_context_for_chunk(entry.title, c) for c in chunks]
+                    embed_inputs = [f"{ctx}\n\n{c.content}" if ctx else c.content for c, ctx in zip(chunks, doc_contexts)]
+                else:
+                    doc_contexts = [None] * len(chunks)
+                    embed_inputs = [chunk.content for chunk in chunks]
+            for chunk, embed_input, doc_context in zip(chunks, embed_inputs, doc_contexts):
                 meta = chunk.chunk_metadata
                 corpus.append(
                     CorpusChunk(
@@ -411,9 +423,15 @@ def chunk_corpus(
                         char_start=meta.get("char_start"),
                         char_end=meta.get("char_end"),
                         embed_input=embed_input,
-                        context=meta.get("context") or None,
+                        context=doc_context or meta.get("context") or None,
                         fmt=meta.get("format"),
                         chunker_version=meta.get("chunker_version"),
+                        section_path=(
+                            tuple(meta["section_path"])
+                            if source_kind == "document" and meta.get("section_path") is not None
+                            else None
+                        ),
+                        doc_title=entry.title if source_kind == "document" else "",
                     )
                 )
     return corpus
@@ -587,6 +605,11 @@ def structure_report(entries: list[DocEntry], force_doc_type: str | None = None)
             if rows
         },
         "git_context": csm.merge_git_context_stats([r["git_context"] for r in git_rows]) if git_rows else None,
+        "document_context": csm.document_context_stats(
+            [(c.embed_input, c.content, c.doc_title, c.section_path) for c in corpus if c.source_kind == "document"]
+        )
+        if document_rows
+        else None,
         "chunks": {"by_source": chunk_stats},
         # 문서 청크의 포맷별 개수(format 메타데이터가 없는 v1 청크는 "v1").
         "format_counts": _format_counts(corpus),

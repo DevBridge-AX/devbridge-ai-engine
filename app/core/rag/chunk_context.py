@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from app.config import get_settings
+from app.config import effective_chunk_context_mode, get_settings
 from app.core.llm.provider import call_with_model
 from app.core.rag.chunker import Chunk
 
@@ -72,7 +72,7 @@ async def generate_chunk_contexts(
     start = time.perf_counter()
     contexts: list[str | None] = [None] * len(chunks)
 
-    if not settings.chunk_context_enabled or not chunks:
+    if effective_chunk_context_mode(settings) != "llm" or not chunks:
         return ChunkContextResult(contexts, 0, 0, 0, 0, 0.0, 0, 0)
 
     reuse = reuse or {}
