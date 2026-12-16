@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 
+import httpx
 import pytest
 
 from app.config import get_settings
@@ -164,6 +165,100 @@ def test_no_access_filter_cli(monkeypatch, tmp_path):
         assert rag_eval.main(["--live", "--limit", "3", "--out", str(out), *flags]) == 0
         meta = json.loads(out.with_name(f"{out.stem}.meta.json").read_text(encoding="utf-8"))
         assert meta["access_filter"] is expected
+
+
+def _flaky_embed(failures: int, status: int = 429):
+    """처음 failures번 호출은 status 응답의 HTTPStatusError를 던지고 이후는 가짜 임베딩에 위임한다."""
+    state = {"calls": 0}
+
+    async def flaky(texts, **kwargs):
+        state["calls"] += 1
+        if state["calls"] <= failures:
+            request = httpx.Request("POST", "http://embed.test/v1/embeddings")
+            raise httpx.HTTPStatusError(
+                "error", request=request, response=httpx.Response(status, request=request)
+            )
+        return await _fake_embed_texts(texts, **kwargs)
+
+    return flaky
+
+
+def test_embed_retries_recovers_from_429(monkeypatch, records):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    _patch_embed(monkeypatch, _flaky_embed(3))
+    stats: dict = {}
+    got = asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=3, seeding_stats=stats))
+    assert got == records
+    assert stats["embed_retry_count"] == 3
+
+
+def test_embed_retries_zero_does_not_retry(monkeypatch):
+    import asyncio
+
+    _patch_embed(monkeypatch, _flaky_embed(1))
+    stats: dict = {}
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, seeding_stats=stats))
+    assert "embed_retry_count" not in stats
+
+
+def test_embed_retries_exhausted_raises(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    _patch_embed(monkeypatch, _flaky_embed(3))
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=2))
+
+
+def test_embed_retries_ignores_non_429(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    flaky = _flaky_embed(1, status=500)
+    _patch_embed(monkeypatch, flaky)
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=3))
+
+
+def test_embed_retries_restores_embed_texts(monkeypatch):
+    import asyncio
+
+    from app.core.rag import retriever
+    from app.pipelines import document_ingestion, git_ingestion
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    modules = (retriever, document_ingestion, git_ingestion)
+    git_original = git_ingestion.embed_texts
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    before = [m.embed_texts for m in modules]
+    assert before[2] is git_original
+    asyncio.run(rag_eval._collect_records(3, _TOP_K, embed_retries=2))
+    assert [m.embed_texts for m in modules] == before
+    assert all(a is b for a, b in zip([m.embed_texts for m in modules], before))
+
+    _patch_embed(monkeypatch, _flaky_embed(5))
+    before = [m.embed_texts for m in modules]
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(3, _TOP_K, embed_retries=1))
+    assert all(a is b for a, b in zip([m.embed_texts for m in modules], before))
+
+
+def test_embed_retries_cli(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--from-cache", str(tmp_path / "x.jsonl"), "--embed-retries", "2"])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--embed-retries", "-1"])
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag-retries.jsonl"
+    assert rag_eval.main(["--live", "--limit", "3", "--out", str(out), "--embed-retries", "2"]) == 0
+    meta = json.loads(out.with_name(f"{out.stem}.meta.json").read_text(encoding="utf-8"))
+    assert meta["embed_retries"] == 2
+    assert meta["embed_retry_count"] == 0
 
 
 def test_substring_hit_matches_chunk_content(records):
