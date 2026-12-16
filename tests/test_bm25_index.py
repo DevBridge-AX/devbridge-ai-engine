@@ -158,3 +158,42 @@ class TestBM25IndexManager:
 
         results = manager.search("API", "ws1", db, top_k=2)
         assert len(results) <= 2
+
+
+class TestBM25Tokenizer:
+
+    def test_default_index_records_current(self):
+        manager = BM25IndexManager()
+        manager.search("인증", "ws1", _make_mock_db(SAMPLE_CHUNKS_WS1), top_k=3)
+        assert manager._indices["ws1"].tokenizer == "current"
+
+    def test_changing_setting_rebuilds_index(self, monkeypatch):
+        rows = [
+            MockRow(1, "센터 운영 시간 안내"),
+            MockRow(2, "배포 절차 문서"),
+            MockRow(3, "로그 수집 설정"),
+            MockRow(4, "권한 관리 정책"),
+        ]
+        manager = BM25IndexManager()
+        db = _make_mock_db(rows)
+
+        # current 토크나이저는 "센터의"에서 "센터"를 만들지 못한다.
+        assert manager.search("센터의", "ws1", db, top_k=3) == []
+        assert manager._indices["ws1"].tokenizer == "current"
+
+        db.execute.reset_mock()
+        monkeypatch.setenv("BM25_TOKENIZER", "josa_strip")
+        get_settings.cache_clear()
+        try:
+            results = manager.search("센터의", "ws1", db, top_k=3)
+            db.execute.assert_called_once()
+            assert manager._indices["ws1"].tokenizer == "josa_strip"
+            assert [r.chunk_id for r in results] == [1]
+
+            # 같은 설정이면 캐시를 재사용한다.
+            db.execute.reset_mock()
+            manager.search("센터의", "ws1", db, top_k=3)
+            db.execute.assert_not_called()
+        finally:
+            monkeypatch.undo()
+            get_settings.cache_clear()

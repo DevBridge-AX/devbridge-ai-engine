@@ -149,6 +149,9 @@ class Settings(BaseSettings):
     # 문서는 포맷을 판별해 마크다운은 헤더 섹션·표·코드 블록 경계로, 일반 텍스트는 원문의 연속 구간으로 나눈다.
     # 기본 v1은 기존 동작을 그대로 유지한다.
     chunker_version: Literal["v1", "v2"] = "v1"
+    # BM25 토크나이저. current(기본)는 기존 동작 그대로이며, bigram_all/josa_strip/kiwi는 한국어 토큰화 비교용 후보다.
+    # kiwi는 선택 의존성(kiwipiepy)이 필요하고 없으면 current로 되돌아간다.
+    bm25_tokenizer: Literal["current", "bigram_all", "josa_strip", "kiwi"] = "current"
     # 문맥 생성 호출이 429를 받았을 때 백오프(15·30·60초) 재시도 최대 횟수
     chunk_context_max_retries: int = Field(3, ge=0)
 
