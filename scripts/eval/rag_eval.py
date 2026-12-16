@@ -3,11 +3,17 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 
 - --live: manifest의 가상 문서(기본 40건)를 tmp 워크스페이스에 실 임베딩으로 시딩하고, 케이스마다
   retriever.retrieve(access=...)를 호출해 결과를 data/eval/rag-{YYYYmmdd-HHMMSS}.jsonl로 저장합니다.
-  임베딩 API만 호출합니다(문서 청크 + 질의 80건, LLM 호출 없음). RUN_LIVE_LLM=1 필요.
+  임베딩 API만 호출합니다(문서 청크 + 케이스당 질의 1건, LLM 호출 없음). RUN_LIVE_LLM=1 필요.
   --manifest / --cases 로 다른 문서 셋·케이스 파일을 지정할 수 있습니다.
 - --rerank: --live와 함께 쓰며 settings.rerank_enabled(RERANK_ENABLED=true)가 켜져 있어야 합니다.
   retrieve(top_k=max(top_k, rerank_candidates)) 후 reranker.rerank를 호출해 레코드에 retrieved(후보 전체,
   원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다. 케이스당 LLM 호출이 1회 추가됩니다.
+- --no-access-filter: --live와 함께 쓰며 모든 케이스를 전체 권한으로 검색합니다(접근 제어가 없을 때의 기준선 측정용).
+  채점은 케이스의 forbidden_doc_keys 그대로라 ACL leak 열이 "필터가 없으면 노출되는 케이스 수"가 됩니다.
+  레코드에 access_filter=false가 추가되고 메타 파일의 access_filter도 false가 됩니다.
+- --embed-retries N: --live와 함께 쓰며, 임베딩 호출이 429(요청 제한)로 실패하면 15초·30초·60초... 대기 후 호출당 최대 N번
+  다시 시도합니다(기본 0). 평가 전용이며 앱 경로는 재시도하지 않습니다. 메타 파일에 embed_retries와 실제 재시도 횟수
+  embed_retry_count가 남습니다.
 - --from-cache <path>: 저장된 jsonl로 지표를 집계해 markdown 표를 출력합니다(API 호출 없음).
   레코드는 정답 문서의 그룹(manifest note 접두사)을 doc_group으로 가지며, 있으면 "문서 그룹별" 표를 함께 출력합니다.
   레코드에 reranked가 있으면 기준선(retrieved)·리랭크(reranked) 표와 카테고리별 차이 표를 함께 출력합니다.
@@ -37,7 +43,8 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 사용법:
     RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live [--limit N] [--top-k 5]
         [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
-        [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]]
+        [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]] [--no-access-filter]
+        [--embed-retries N]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --structure-report [--verbose] [--manifest PATH] [--force-doc-type VALUE]
@@ -49,6 +56,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 
 import argparse
 import asyncio
+import contextlib
 import json
 import subprocess
 import sys
@@ -114,6 +122,92 @@ def _live_enabled() -> bool:
     return bool(get_settings().gms_api_key)
 
 
+# 임베딩 429 재시도의 기본 대기 초(15, 30, 60, 60...). 테스트에서 0으로 바꿔 실제 대기를 피한다.
+_EMBED_RETRY_BASE_SECONDS = 15.0
+
+
+def _quota_info(response) -> tuple[str, bool]:
+    """429 응답 본문에서 걸린 한도를 읽어 (표시 문자열, 하루 한도 여부)를 돌려줍니다.
+
+    본문이 JSON이 아니거나 한도 정보가 없으면 ("", False)입니다. 하루 한도는 몇십 초 기다려도 풀리지 않으므로
+    호출 쪽이 재시도 여부를 가르는 데 씁니다.
+    """
+    try:
+        details = response.json().get("error", {}).get("details", [])
+    except (ValueError, AttributeError):
+        return "", False
+    parts: list[str] = []
+    daily = False
+    for detail in details if isinstance(details, list) else []:
+        for violation in detail.get("violations", []) if isinstance(detail, dict) else []:
+            quota_id = str(violation.get("quotaId", ""))
+            parts.append(f"{quota_id}={violation.get('quotaValue')}")
+            daily = daily or "PerDay" in quota_id
+    return ", ".join(parts), daily
+
+
+@contextlib.contextmanager
+def _embed_retry_patch(embed_retries: int, counter: dict):
+    """평가 전용: 임베딩 호출의 429를 백오프 후 재시도하도록 embed_texts를 임시로 감쌉니다.
+
+    live 경로가 쓰는 세 곳(retriever, document_ingestion, git_ingestion)의 embed_texts를 호출 시점에 바인딩된
+    객체 그대로 감싸고, 종료 시 원래 객체로 복원합니다. 429가 아닌 오류와 재시도 소진 후의 오류는 그대로 다시 던집니다.
+    응답이 하루 한도(quotaId에 PerDay)를 가리키면 기다려도 풀리지 않으므로 재시도하지 않고 바로 던집니다.
+    실제 재시도 횟수는 counter["count"]에 누적합니다. embed_retries<=0이면 아무것도 바꾸지 않습니다.
+    """
+    if embed_retries <= 0:
+        yield
+        return
+
+    import importlib
+
+    import httpx
+
+    def wrap(original):
+        async def wrapped(*args, **kwargs):
+            attempt = 0
+            while True:
+                try:
+                    return await original(*args, **kwargs)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 429:
+                        raise
+                    quota, daily = _quota_info(exc.response)
+                    suffix = f" [{quota}]" if quota else ""
+                    if daily:
+                        print(f"임베딩 429: 하루 한도라 재시도하지 않음{suffix}", file=sys.stderr)
+                        raise
+                    if attempt >= embed_retries:
+                        raise
+                    wait = min(_EMBED_RETRY_BASE_SECONDS * 2**attempt, 60)
+                    attempt += 1
+                    counter["count"] = counter.get("count", 0) + 1
+                    print(
+                        f"임베딩 429: {wait:g}초 대기 후 재시도 ({attempt}/{embed_retries}){suffix}",
+                        file=sys.stderr,
+                    )
+                    await asyncio.sleep(wait)
+
+        return wrapped
+
+    sites = [
+        importlib.import_module(name)
+        for name in (
+            "app.core.rag.retriever",
+            "app.pipelines.document_ingestion",
+            "app.pipelines.git_ingestion",
+        )
+    ]
+    originals = [(module, module.embed_texts) for module in sites]
+    try:
+        for module, original in originals:
+            module.embed_texts = wrap(original)
+        yield
+    finally:
+        for module, original in originals:
+            module.embed_texts = original
+
+
 async def _collect_records(
     limit: int | None,
     top_k: int,
@@ -125,6 +219,8 @@ async def _collect_records(
     force_doc_type: str | None = None,
     seeding_stats: dict | None = None,
     dump_ranks: int = 0,
+    no_access_filter: bool = False,
+    embed_retries: int = 0,
 ) -> list[dict]:
     """tmp 워크스페이스를 시드하고 케이스마다 retrieve를 호출합니다. 게이트는 main의 책임입니다.
 
@@ -136,6 +232,11 @@ async def _collect_records(
     임베딩 토큰 합계(chunks_by_source_type, embedding_provider_tokens)를 채워 줍니다(레코드에는 넣지 않음).
     dump_ranks>0이면 벡터·BM25 후보 순위 목록(접근 제어 필터 이전, 각 dump_ranks건)과 retrieve_k, acl_restricted,
     retrieved/reranked 항목의 chunk_index를 레코드에 추가합니다. 0이면 기존 레코드 형태 그대로입니다.
+    no_access_filter=True면 케이스의 access 대신 전체 권한으로 검색하고 레코드에 access_filter=False를 추가합니다
+    (forbidden_doc_keys는 케이스 값 그대로 기록해 채점 기준은 바뀌지 않음).
+    embed_retries>0이면 시딩과 케이스 루프 동안 임베딩 호출이 429로 실패할 때 15초·30초·60초... 백오프 후 호출당 최대
+    embed_retries번 다시 시도합니다(앱 경로는 재시도 없음). seeding_stats를 주면 실제 재시도 횟수를
+    embed_retry_count로 채웁니다(embed_retries>0일 때만, 레코드에는 넣지 않음).
     """
     import os
 
@@ -154,7 +255,11 @@ async def _collect_records(
             return None
         return next(iter(groups))
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    retry_counter: dict = {}
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp,
+        _embed_retry_patch(embed_retries, retry_counter),
+    ):
         tmp_path = Path(tmp)
         vector_store_path = tmp_path / "vector_store"
         metrics_dir = tmp_path / "metrics"
@@ -172,6 +277,7 @@ async def _collect_records(
             if seeding_stats is not None:
                 seeding_stats.update(_seeding_stats(db, workspace_id, metrics_dir))
             records = []
+            full_access = retriever.AccessFilter(accessible_task_ids=None, can_view_restricted=True)
             retrieve_k = max(top_k, get_settings().rerank_candidates) if rerank else top_k
 
             def to_items(case, chunks, chunk_index_of: dict[int, int] | None = None) -> list[dict]:
@@ -192,7 +298,7 @@ async def _collect_records(
                 return items
 
             for case in cases:
-                access = access_filter_for(case)
+                access = full_access if no_access_filter else access_filter_for(case)
                 dump_fields: dict = {}
                 chunk_index_of: dict[int, int] | None = None
                 if dump_ranks > 0:
@@ -250,10 +356,14 @@ async def _collect_records(
                         # 시딩 조건 기록(CHUNK_CONTEXT_ENABLED/CHUNK_CONTEXT_BM25): 파일만 봐도 조건을 알 수 있게 한다.
                         "chunk_context": bool(get_settings().chunk_context_enabled),
                         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
+                        # 필터를 끈 실행만 표시해 기본 실행의 레코드 형태를 유지한다.
+                        **({"access_filter": False} if no_access_filter else {}),
                         **rerank_fields,
                         **dump_fields,
                     }
                 )
+            if seeding_stats is not None and embed_retries > 0:
+                seeding_stats["embed_retry_count"] = retry_counter.get("count", 0)
             return records
         finally:
             db.close()
@@ -555,6 +665,17 @@ def main(argv: list[str] | None = None) -> int:
         help="--rerank 시 429(요청 제한)로 fallback한 케이스를 백오프 후 다시 시도하는 최대 횟수 (기본 0).",
     )
     parser.add_argument(
+        "--embed-retries",
+        type=int,
+        default=0,
+        help="--live 시 임베딩 호출이 429(요청 제한)로 실패하면 백오프 후 다시 시도하는 최대 횟수 (기본 0, 평가 전용).",
+    )
+    parser.add_argument(
+        "--no-access-filter",
+        action="store_true",
+        help="--live 시 모든 케이스를 전체 권한으로 검색합니다(채점은 케이스의 forbidden_doc_keys 그대로).",
+    )
+    parser.add_argument(
         "--dump-ranks",
         type=int,
         nargs="?",
@@ -608,6 +729,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--live와 --from-cache는 동시에 지정할 수 없습니다.")
     if args.rerank and not args.live:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
+    if args.no_access_filter and not args.live:
+        parser.error("--no-access-filter는 --live와 함께만 사용할 수 있습니다.")
+    if args.embed_retries < 0:
+        parser.error("--embed-retries는 0 이상이어야 합니다.")
+    if args.embed_retries > 0 and not args.live:
+        parser.error("--embed-retries는 --live와 함께만 사용할 수 있습니다.")
     if args.pool_sim and not args.from_cache:
         parser.error("--pool-sim은 --from-cache와 함께만 사용할 수 있습니다.")
     if args.include_holdout and not (args.pool_sim or args.bm25_only):
@@ -713,6 +840,8 @@ def main(argv: list[str] | None = None) -> int:
                 force_doc_type=args.force_doc_type,
                 seeding_stats=seeding_stats,
                 dump_ranks=args.dump_ranks,
+                no_access_filter=args.no_access_filter,
+                embed_retries=args.embed_retries,
             )
         )
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -727,6 +856,9 @@ def main(argv: list[str] | None = None) -> int:
             **_chunk_settings_meta(),
             "top_k": args.top_k,
             "rerank": bool(args.rerank),
+            "access_filter": not args.no_access_filter,
+            "embed_retries": args.embed_retries,
+            "embed_retry_count": seeding_stats.get("embed_retry_count", 0),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "seeding": {
                 "chunks_by_source_type": seeding_stats.get("chunks_by_source_type"),

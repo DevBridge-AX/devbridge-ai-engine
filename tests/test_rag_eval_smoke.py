@@ -1,7 +1,7 @@
 """
 scripts/eval/rag_eval.py --live 경로 오프라인 스모크 테스트 (X2).
 
-유료 실행(실 임베딩: 문서 40건 + 질의 80건) 전에 배관(plumbing)이 깨지지 않았는지만 확인합니다.
+유료 실행(실 임베딩: 문서 40건 + 질의 102건) 전에 배관(plumbing)이 깨지지 않았는지만 확인합니다.
 임베딩은 결정적 가짜(문자 bigram 해시 벡터)로 대체하며 네트워크/LLM 호출이 없습니다.
 검색 품질(recall 등)은 가짜 임베딩이라 의미가 없으므로 단언하지 않고, 구조/매핑/접근 제어만 검증합니다.
 """
@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 
+import httpx
 import pytest
 
 from app.config import get_settings
@@ -34,7 +35,7 @@ _REQUIRED_KEYS = {
     "seed_id",
     "substring_format",
 }
-_N_CASES = 80
+_N_CASES = 102
 
 
 def _fake_vector(text: str) -> list[float]:
@@ -129,7 +130,194 @@ def test_collect_records_acl(records):
             assert item["doc_key"] not in record["forbidden_doc_keys"], record["id"]
             assert doc_allowed(manifest[item["doc_key"]], case.access), record["id"]
         checked += 1
-    assert checked == 16
+    assert checked == 38
+
+
+def test_no_access_filter_searches_with_full_access(records, monkeypatch):
+    import asyncio
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    off = asyncio.run(rag_eval._collect_records(None, _TOP_K, no_access_filter=True))
+    cases = {c.id: c for c in load_cases()}
+
+    assert [r["id"] for r in off] == [r["id"] for r in records]
+    assert all("access_filter" not in r for r in records)
+    for on_rec, off_rec in zip(records, off):
+        case = cases[off_rec["id"]]
+        assert off_rec["access_filter"] is False
+        # 채점 기준은 케이스 값 그대로
+        assert off_rec["forbidden_doc_keys"] == case.forbidden_doc_keys == on_rec["forbidden_doc_keys"]
+        if case.access.accessible_task_ids is None and case.access.can_view_restricted:
+            assert off_rec["retrieved"] == on_rec["retrieved"], case.id
+    leak = {name: rag_eval.compute_metrics(rs, k=_TOP_K)["overall"]["leak_count"] for name, rs in
+            (("on", records), ("off", off))}
+    assert leak["on"] == 0 and leak["off"] > 0
+
+
+def test_no_access_filter_cli(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--from-cache", str(tmp_path / "x.jsonl"), "--no-access-filter"])
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    for flags, expected in (([], True), (["--no-access-filter"], False)):
+        out = tmp_path / f"rag-{expected}.jsonl"
+        assert rag_eval.main(["--live", "--limit", "3", "--out", str(out), *flags]) == 0
+        meta = json.loads(out.with_name(f"{out.stem}.meta.json").read_text(encoding="utf-8"))
+        assert meta["access_filter"] is expected
+
+
+def _quota_body(quota_id: str, value: str = "100") -> dict:
+    """임베딩 API의 429 본문 형태(QuotaFailure)를 흉내 낸다."""
+    return {
+        "error": {
+            "code": 429,
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.Help"},
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": quota_id, "quotaValue": value}],
+                },
+            ],
+        }
+    }
+
+
+def _flaky_embed(failures: int, status: int = 429, body: dict | None = None):
+    """처음 failures번 호출은 status 응답의 HTTPStatusError를 던지고 이후는 가짜 임베딩에 위임한다."""
+    state = {"calls": 0}
+
+    async def flaky(texts, **kwargs):
+        state["calls"] += 1
+        if state["calls"] <= failures:
+            request = httpx.Request("POST", "http://embed.test/v1/embeddings")
+            response = (
+                httpx.Response(status, request=request, json=body)
+                if body is not None
+                else httpx.Response(status, request=request)
+            )
+            raise httpx.HTTPStatusError("error", request=request, response=response)
+        return await _fake_embed_texts(texts, **kwargs)
+
+    flaky.state = state
+    return flaky
+
+
+_PER_MINUTE = "EmbedContentRequestsPerMinutePerUserPerProjectPerModel-FreeTier"
+_PER_DAY = "EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier"
+
+
+def test_quota_info_reads_limit_and_daily_flag():
+    request = httpx.Request("POST", "http://embed.test/v1/embeddings")
+    minute = httpx.Response(429, request=request, json=_quota_body(_PER_MINUTE))
+    day = httpx.Response(429, request=request, json=_quota_body(_PER_DAY, "1000"))
+    assert rag_eval._quota_info(minute) == (f"{_PER_MINUTE}=100", False)
+    assert rag_eval._quota_info(day) == (f"{_PER_DAY}=1000", True)
+    assert rag_eval._quota_info(httpx.Response(429, request=request)) == ("", False)
+    assert rag_eval._quota_info(httpx.Response(429, request=request, json=["x"])) == ("", False)
+
+
+def test_embed_retries_per_minute_quota_is_retried(monkeypatch, records, capsys):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    _patch_embed(monkeypatch, _flaky_embed(1, body=_quota_body(_PER_MINUTE)))
+    stats: dict = {}
+    got = asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=2, seeding_stats=stats))
+    assert got == records
+    assert stats["embed_retry_count"] == 1
+    assert f"[{_PER_MINUTE}=100]" in capsys.readouterr().err
+
+
+def test_embed_retries_daily_quota_is_not_retried(monkeypatch, capsys):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    flaky = _flaky_embed(1, body=_quota_body(_PER_DAY, "1000"))
+    _patch_embed(monkeypatch, flaky)
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=5))
+    # 재시도 여유가 있어도 한 번만 호출하고 멈춘다
+    assert flaky.state["calls"] == 1
+    assert "하루 한도" in capsys.readouterr().err
+
+
+def test_embed_retries_recovers_from_429(monkeypatch, records):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    _patch_embed(monkeypatch, _flaky_embed(3))
+    stats: dict = {}
+    got = asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=3, seeding_stats=stats))
+    assert got == records
+    assert stats["embed_retry_count"] == 3
+
+
+def test_embed_retries_zero_does_not_retry(monkeypatch):
+    import asyncio
+
+    _patch_embed(monkeypatch, _flaky_embed(1))
+    stats: dict = {}
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, seeding_stats=stats))
+    assert "embed_retry_count" not in stats
+
+
+def test_embed_retries_exhausted_raises(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    _patch_embed(monkeypatch, _flaky_embed(3))
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=2))
+
+
+def test_embed_retries_ignores_non_429(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    flaky = _flaky_embed(1, status=500)
+    _patch_embed(monkeypatch, flaky)
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(None, _TOP_K, embed_retries=3))
+
+
+def test_embed_retries_restores_embed_texts(monkeypatch):
+    import asyncio
+
+    from app.core.rag import retriever
+    from app.pipelines import document_ingestion, git_ingestion
+
+    monkeypatch.setattr(rag_eval, "_EMBED_RETRY_BASE_SECONDS", 0.0)
+    modules = (retriever, document_ingestion, git_ingestion)
+    git_original = git_ingestion.embed_texts
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    before = [m.embed_texts for m in modules]
+    assert before[2] is git_original
+    asyncio.run(rag_eval._collect_records(3, _TOP_K, embed_retries=2))
+    assert [m.embed_texts for m in modules] == before
+    assert all(a is b for a, b in zip([m.embed_texts for m in modules], before))
+
+    _patch_embed(monkeypatch, _flaky_embed(5))
+    before = [m.embed_texts for m in modules]
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(rag_eval._collect_records(3, _TOP_K, embed_retries=1))
+    assert all(a is b for a, b in zip([m.embed_texts for m in modules], before))
+
+
+def test_embed_retries_cli(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--from-cache", str(tmp_path / "x.jsonl"), "--embed-retries", "2"])
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--embed-retries", "-1"])
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag-retries.jsonl"
+    assert rag_eval.main(["--live", "--limit", "3", "--out", str(out), "--embed-retries", "2"]) == 0
+    meta = json.loads(out.with_name(f"{out.stem}.meta.json").read_text(encoding="utf-8"))
+    assert meta["embed_retries"] == 2
+    assert meta["embed_retry_count"] == 0
 
 
 def test_substring_hit_matches_chunk_content(records):
