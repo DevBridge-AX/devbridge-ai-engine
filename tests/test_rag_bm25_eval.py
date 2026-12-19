@@ -6,6 +6,7 @@ BM25 단독 평가(--bm25-only), 저장된 벡터 순위와의 병합(--fuse-wit
 
 import asyncio
 import copy
+import dataclasses
 import hashlib
 import json
 import math
@@ -23,6 +24,7 @@ from scripts.eval.rag_docset import (
     DEFAULT_MANIFEST,
     STRUCT_CASES,
     STRUCT_MANIFEST,
+    CaseAccess,
     CorpusChunk,
     _doc_type_for,
     chunk_corpus,
@@ -374,8 +376,25 @@ def test_bm25_only_rejects_acl_set(capsys, tmp_path):
         ["--bm25-only", "--manifest", str(DEFAULT_MANIFEST), "--cases", str(DEFAULT_CASES), "--out", str(out)]
     )
     assert code == 1
-    assert "접근 제어가 없는 셋에만" in capsys.readouterr().err
+    assert "접근 제한이 없는 케이스에만" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_acl_violation_decided_by_cases_only():
+    """문서에 task_id/restricted가 있어도 케이스가 모두 전체 권한이면 통과하고, 제한 케이스가 있으면 거부합니다."""
+    entries = load_manifest(DEFAULT_MANIFEST)
+    assert any(e.task_id is not None or e.sensitivity_level == "restricted" for e in entries)
+    cases = load_cases(STRUCT_CASES)
+    assert rag_bm25_eval.acl_violation(entries, cases) is None
+
+    full = CaseAccess(accessible_task_ids=None, can_view_restricted=True)
+    base = cases[0]
+    for access in (
+        CaseAccess(accessible_task_ids=["t-1"], can_view_restricted=True),
+        CaseAccess(accessible_task_ids=None, can_view_restricted=False),
+    ):
+        restricted = dataclasses.replace(base, id="r-1", access=access)
+        assert rag_bm25_eval.acl_violation(entries, [dataclasses.replace(base, access=full), restricted]) is not None
 
 
 @pytest.mark.parametrize(
