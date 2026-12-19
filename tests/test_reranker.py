@@ -225,6 +225,9 @@ class TestRerankLocal:
         assert result.chunks[0] is chunks[1]
         assert all(c.similarity_score == originals[c.chunk_id] for c in result.chunks)
         assert result.usage is None
+        assert result.scores == [0.9, 0.8, 0.7]
+        assert all(type(x) is float for x in result.scores)
+        assert result.scores == sorted(result.scores, reverse=True)
         assert calls[0]["query"] == "질문"
         assert calls[0]["model"] == "local-test-model"
         assert (calls[0]["device"], calls[0]["batch_size"], calls[0]["max_length"]) == ("cpu", 4, 128)
@@ -297,3 +300,29 @@ class TestRerankLocal:
 
         assert result.stage == "applied"
         assert [c.chunk_id for c in result.chunks] == [3, 2, 1]
+
+    async def test_scores_none_on_non_applied_and_llm_paths(self, local, monkeypatch):
+        # 실패 fallback
+        def fail(*a, **k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(reranker.local_reranker, "score_pairs", fail)
+        assert (await rerank("질문", _chunks(6), top_k=3)).scores is None
+        # 후보 수 불일치 fallback
+        self._fake_scorer(monkeypatch, [0.1, 0.2])
+        assert (await rerank("질문", _chunks(6), top_k=3)).scores is None
+        # skipped_few
+        assert (await rerank("질문", _chunks(3), top_k=3)).scores is None
+        # disabled
+        monkeypatch.setattr(
+            reranker, "get_settings", lambda: _settings(rerank_provider="local", rerank_enabled=False)
+        )
+        assert (await rerank("질문", _chunks(6), top_k=3)).scores is None
+
+    async def test_llm_applied_scores_none(self, enabled, monkeypatch):
+        async def fake(model, messages, system, **kwargs):
+            return json.dumps({"ranking": [3, 2, 1]}), LLMUsage(model, 1, 1)
+
+        monkeypatch.setattr(reranker, "call_with_model", fake)
+        result = await rerank("질문", _chunks(6), top_k=3)
+        assert result.applied and result.scores is None

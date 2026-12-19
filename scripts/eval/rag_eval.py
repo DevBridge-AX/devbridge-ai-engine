@@ -7,7 +7,8 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   --manifest / --cases 로 다른 문서 셋·케이스 파일을 지정할 수 있습니다.
 - --rerank: --live와 함께 쓰며 settings.rerank_enabled(RERANK_ENABLED=true)가 켜져 있어야 합니다.
   retrieve(top_k=max(top_k, rerank_candidates)) 후 reranker.rerank를 호출해 레코드에 retrieved(후보 전체,
-  원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다. RERANK_PROVIDER=llm(기본)이면
+  원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다.
+  RERANK_PROVIDER=local이면 reranked 항목 순서대로 리랭커 점수 rerank_scores도 저장합니다(그 외에는 null). RERANK_PROVIDER=llm(기본)이면
   케이스당 LLM 호출이 1회 추가되고, RERANK_PROVIDER=local이면 로컬 CrossEncoder로 채점해 API 호출이 없습니다.
   메타 파일에 rerank_provider, rerank_model(실제 사용 모델), rerank_candidates가 남습니다.
 - --no-access-filter: --live와 함께 쓰며 모든 케이스를 전체 권한으로 검색합니다(접근 제어가 없을 때의 기준선 측정용).
@@ -342,6 +343,7 @@ async def _collect_records(
                         "reranked": to_items(case, rr.chunks, chunk_index_of),
                         "rerank_stage": rr.stage,
                         "rerank_latency_ms": rr.latency_ms,
+                        "rerank_scores": rr.scores,
                     }
                 records.append(
                     {

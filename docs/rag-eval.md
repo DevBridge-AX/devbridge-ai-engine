@@ -126,7 +126,7 @@ PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-YYYYmmd
 - `--manifest PATH --cases PATH`로 다른 문서 셋·케이스 파일을 지정할 수 있다.
 - `EMBEDDING_PROVIDER=local EMBEDDING_MODEL=BAAI/bge-m3`(실행 환경변수)로 실행하면 임베딩을 로컬 모델(`app/core/embeddings/local_embedder.py`, 선택 의존성 `local-embed`)로 만든다. API를 호출하지 않으므로 `GMS_API_KEY`와 요청 한도가 필요 없고, `RUN_LIVE_LLM=1`은 그대로 필요하다. 모델 파일이 이미 받아져 있으면 `HF_HUB_OFFLINE=1`로 외부 접속 없이 실행된다. 메타 파일에 `embedding_provider`, `embedding_model`이 남는다. 다른 임베딩 모델로 잰 회차와는 수치를 직접 비교할 수 없다.
 - `CHUNK_CONTEXT_ENABLED=true`(실행 환경변수)로 시딩하면 청크 문맥 보강 임베딩(`app/core/rag/chunk_context.py`)이 적용된다. 레코드에 `chunk_context`·`chunk_context_bm25` 플래그가 기록된다. 청크 수만큼 문맥 생성 모델 호출이 추가된다.
-- `--rerank`(`--live` 전용, `RERANK_ENABLED=true` 필요): 후보 `RERANK_CANDIDATES`건을 가져와 `app/core/rag/reranker.py`로 재정렬한 결과(`reranked`)를 원래 순서(`retrieved`)와 함께 저장한다. 케이스당 리랭크 모델 호출 1회가 추가된다. `--rerank-interval SEC`는 케이스 간 대기, `--rerank-retries N`은 429(요청 제한) 시 15·30·60초 백오프 재시도 횟수다(평가 전용, 앱 경로는 재시도 없이 fail-open). `--from-cache`는 `reranked`가 있으면 기준선·리랭크·차이 표를 함께 출력한다.
+- `--rerank`(`--live` 전용, `RERANK_ENABLED=true` 필요): 후보 `RERANK_CANDIDATES`건을 가져와 `app/core/rag/reranker.py`로 재정렬한 결과(`reranked`)를 원래 순서(`retrieved`)와 함께 저장한다. 케이스당 리랭크 모델 호출 1회가 추가된다. `RERANK_PROVIDER=local`이면 레코드에 `rerank_scores`(reranked 항목별 리랭커 점수, 같은 순서)도 저장한다. `--rerank-interval SEC`는 케이스 간 대기, `--rerank-retries N`은 429(요청 제한) 시 15·30·60초 백오프 재시도 횟수다(평가 전용, 앱 경로는 재시도 없이 fail-open). `--from-cache`는 `reranked`가 있으면 기준선·리랭크·차이 표를 함께 출력한다.
 - `--live`는 tmp 디렉터리에 sqlite DB와 벡터스토어를 만들어 운영 데이터와 격리하며,
   결과는 `data/eval/rag-{YYYYmmdd-HHMMSS}.jsonl`에 저장된다.
 - 오프라인 검증: `python -m pytest tests/test_rag_docset.py tests/test_rag_eval_metrics.py`

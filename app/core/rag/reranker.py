@@ -48,6 +48,9 @@ class RerankResult:
     stage: str  # "applied" | "disabled" | "skipped_few" | "fallback:<reason>" (예: fallback:timeout, fallback:http_429)
     latency_ms: float
     usage: LLMUsage | None
+    # 로컬 제공자가 적용된 경우에만 채워집니다. scores[i]는 chunks[i]의 리랭커 점수(길이·순서 동일).
+    # LLM·disabled·skipped·fallback 경로는 None.
+    scores: list[float] | None = None
 
 
 def build_rerank_prompt(query: str, chunks: list[RetrievedChunk], top_k: int) -> tuple[str, str]:
@@ -133,6 +136,7 @@ async def _rerank_local(query, chunks, top_k, start, fallback) -> RerankResult:
         "applied",
         (time.perf_counter() - start) * 1000,
         None,
+        [float(scores[i]) for i in order],
     )
 
 

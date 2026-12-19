@@ -439,7 +439,8 @@ def test_collect_records_rerank_structure(monkeypatch):
     applied = 0
     for record in records:
         assert _REQUIRED_KEYS <= record.keys()
-        assert {"reranked", "rerank_stage", "rerank_latency_ms"} <= record.keys()
+        assert {"reranked", "rerank_stage", "rerank_latency_ms", "rerank_scores"} <= record.keys()
+        assert record["rerank_scores"] is None  # LLM 제공자는 점수가 없다
         retrieved, reranked = record["retrieved"], record["reranked"]
         assert len(retrieved) <= 10
         assert [r["rank"] for r in retrieved] == list(range(1, len(retrieved) + 1))
@@ -756,7 +757,14 @@ def test_main_live_rerank_local_meta_without_api_key(monkeypatch, tmp_path):
     assert meta["rerank_provider"] == "local"
     assert meta["rerank_model"] == "fake/reranker"
     assert meta["rerank_candidates"] == get_settings().rerank_candidates
-    assert any(r["rerank_stage"] == "applied" for r in rag_eval.load_cache(out))
+    records = rag_eval.load_cache(out)
+    assert any(r["rerank_stage"] == "applied" for r in records)
+    for r in records:
+        if r["rerank_stage"] == "applied":
+            assert isinstance(r["rerank_scores"], list) and len(r["rerank_scores"]) == len(r["reranked"])
+            assert r["rerank_scores"] == sorted(r["rerank_scores"], reverse=True)
+        else:
+            assert r["rerank_scores"] is None
 
 
 def test_main_live_without_rerank_meta_has_no_rerank_keys(monkeypatch, tmp_path):
