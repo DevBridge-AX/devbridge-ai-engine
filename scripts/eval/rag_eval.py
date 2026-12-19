@@ -38,8 +38,8 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   Git 커밋은 "git_diff"로 청킹합니다.
 - --dump-ranks [N]: --live와 함께 쓰며(값 없이 쓰면 60), 케이스마다 벡터·BM25 후보 순위 목록을 접근 제어 필터 이전 기준으로
   N건까지 레코드에 함께 저장합니다(vector_ranked, bm25_ranked, retrieve_k, acl_restricted, retrieved의 chunk_index).
-  후보 풀 크기와 병합 규칙을 오프라인에서 다시 계산하기 위한 용도이며, 접근 제어 재조회가 풀을 retrieve_k x 6까지 늘리므로
-  N은 retrieve_k x 6 이상이어야 합니다. 하이브리드 경로 전용이라 BM25_ENABLED=true가 필요합니다(청크 원문은 저장하지 않음).
+  후보 풀 크기와 병합 규칙을 오프라인에서 다시 계산하기 위한 용도이며, 접근 제어 재조회가 풀을 retrieve_k x min(HYBRID_OVERFETCH_FACTOR x 2, 12)까지 늘리므로
+  N은 그 값 이상이어야 합니다(기본 배수 3이면 retrieve_k x 6). 레코드와 meta에는 hybrid_overfetch_factor도 기록합니다. 하이브리드 경로 전용이라 BM25_ENABLED=true가 필요합니다(청크 원문은 저장하지 않음).
 - --pool-sim: --from-cache와 함께 쓰며, --dump-ranks로 저장한 캐시의 순위 목록으로 후보 풀 크기·병합 규칙 변형을
   오프라인에서 다시 계산해 변형별 지표, 풀 구성 표, 벡터에만 있는 정답 케이스를 출력합니다(API 호출 없음).
   기본은 split이 tune이거나 없는 케이스만 집계하며 --include-holdout(--pool-sim 전용)을 주면 holdout도 포함합니다.
@@ -426,6 +426,7 @@ async def _collect_records(
                         "chunk_context": effective_chunk_context_mode(get_settings()) == "llm",
                         "chunk_context_mode": effective_chunk_context_mode(get_settings()),
                         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
+                        "git_chunk_context_body": bool(get_settings().git_chunk_context_body),
                         # 필터를 끈 실행만 표시해 기본 실행의 레코드 형태를 유지한다.
                         **({"access_filter": False} if no_access_filter else {}),
                         **transform_fields,
@@ -460,6 +461,7 @@ def _dump_rank_fields(
     """
     from sqlalchemy import select
 
+    from app.config import get_settings
     from app.core.rag import retriever
     from app.db.models import DocumentChunk
     from app.db.vector_store import get_vector_store
@@ -505,6 +507,8 @@ def _dump_rank_fields(
 
     fields = {
         "retrieve_k": retrieve_k,
+        # 이 실행의 하이브리드 풀 배수(HYBRID_OVERFETCH_FACTOR). 오프라인 모의가 같은 풀로 재현하는 데 쓴다.
+        "hybrid_overfetch_factor": getattr(get_settings(), "hybrid_overfetch_factor", 3),
         "acl_restricted": restricted,
         "vector_ranked": [{**ranked_item(r["chunk_id"]), "score": r["score"]} for r in vector_raw],
         "bm25_ranked": [{**ranked_item(r.chunk_id), "rank": r.bm25_rank} for r in bm25_raw],
@@ -619,7 +623,7 @@ def _render_report(records: list[dict], k: int) -> str:
 
 
 def _chunk_settings_meta() -> dict:
-    """메타 파일에 적는 청킹·색인·임베딩 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_MODE, CHUNK_CONTEXT_BM25, BM25_TOKENIZER, EMBEDDING_PROVIDER, EMBEDDING_MODEL)."""
+    """메타 파일에 적는 청킹·색인·임베딩 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_MODE, CHUNK_CONTEXT_BM25, GIT_CHUNK_CONTEXT_BODY, BM25_TOKENIZER, EMBEDDING_PROVIDER, EMBEDDING_MODEL)."""
     from app.config import effective_chunk_context_mode, get_settings
 
     settings = get_settings()
@@ -627,6 +631,7 @@ def _chunk_settings_meta() -> dict:
         "chunker_version": settings.chunker_version,
         "chunk_context_mode": effective_chunk_context_mode(settings),
         "chunk_context_bm25": bool(settings.chunk_context_bm25),
+        "git_chunk_context_body": bool(settings.git_chunk_context_body),
         "bm25_tokenizer": settings.bm25_tokenizer,
         "embedding_provider": settings.embedding_provider,
         "embedding_model": settings.embedding_model,
@@ -957,10 +962,12 @@ def main(argv: list[str] | None = None) -> int:
         from app.config import get_settings
 
         retrieve_k = max(args.top_k, get_settings().rerank_candidates) if args.rerank else args.top_k
-        if args.dump_ranks < retrieve_k * 6:
+        # 접근 제어 재조회가 풀 배수를 2배(상한 12)로 늘리므로 그 최대 깊이만큼 기록해야 한다.
+        max_factor = min(get_settings().hybrid_overfetch_factor * 2, 12)
+        if args.dump_ranks < retrieve_k * max_factor:
             parser.error(
-                f"--dump-ranks는 retrieve_k x 6 = {retrieve_k * 6} 이상이어야 합니다 "
-                "(접근 제어 재조회가 후보 풀을 retrieve_k x 6까지 늘리기 때문)."
+                f"--dump-ranks는 retrieve_k x {max_factor} = {retrieve_k * max_factor} 이상이어야 합니다 "
+                f"(접근 제어 재조회가 후보 풀을 retrieve_k x {max_factor}까지 늘리기 때문)."
             )
 
     if args.structure_report:
@@ -1102,6 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
             by_type = seeding_stats.get("chunks_by_source_type")
             meta["dump_ranks"] = args.dump_ranks
             meta["retrieve_k"] = retrieve_k
+            meta["hybrid_overfetch_factor"] = get_settings().hybrid_overfetch_factor
             meta["corpus_chunks"] = sum(by_type.values()) if by_type else None
         _meta_path(out_path).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         if replay_stats is not None:

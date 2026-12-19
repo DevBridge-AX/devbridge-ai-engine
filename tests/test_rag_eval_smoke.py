@@ -582,6 +582,31 @@ def test_main_live_dump_ranks_meta_and_from_cache(monkeypatch, tmp_path, capsys)
     assert capsys.readouterr().out == dump_text
 
 
+def test_dump_ranks_records_and_meta_carry_overfetch_factor(monkeypatch, tmp_path, dump_records):
+    assert all(r["hybrid_overfetch_factor"] == 3 for r in dump_records)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag-dump.jsonl"
+    assert rag_eval.main(["--live", "--dump-ranks", "--limit", "3", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["hybrid_overfetch_factor"] == 3
+    assert meta["git_chunk_context_body"] is False
+
+
+def test_dump_ranks_minimum_depth_follows_overfetch_factor(monkeypatch, tmp_path):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    monkeypatch.setenv("HYBRID_OVERFETCH_FACTOR", "1")
+    get_settings.cache_clear()
+    out = tmp_path / "x.jsonl"
+    # 배수 1이면 재조회 후 풀이 retrieve_k x 2라서 그 깊이면 충분하다
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--dump-ranks", str(_TOP_K * 2 - 1), "--out", str(out)])
+    assert rag_eval.main(["--live", "--dump-ranks", str(_TOP_K * 2), "--limit", "3", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["hybrid_overfetch_factor"] == 1
+    assert all(r["hybrid_overfetch_factor"] == 1 for r in rag_eval.load_cache(out))
+
+
 def test_main_live_without_dump_meta_has_no_dump_keys(monkeypatch, tmp_path):
     _patch_embed(monkeypatch, _fake_embed_texts)
     monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)

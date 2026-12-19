@@ -112,11 +112,11 @@ def _result_item(key: tuple[str, int], source_item: dict, rank: int, similarity:
 def simulate_current(record: dict, top_k: int) -> list[dict]:
     """retriever.retrieve의 하이브리드 경로를 재현합니다.
 
-    풀은 top_k x 3이고, 접근 제한이 있어 병합 결과가 top_k건 미만이며 첫 풀에서 후보 페이지가 가득 찼으면
+    풀은 top_k x factor(레코드의 hybrid_overfetch_factor, 없으면 3)이고, 접근 제한이 있어 병합 결과가 top_k건 미만이며 첫 풀에서 후보 페이지가 가득 찼으면
     (접근 필터 이전 기준) 풀을 한 번 늘려 다시 병합합니다(retrieve의 재조회 루프와 같은 조건).
     """
     vector, bm25 = record["vector_ranked"], record["bm25_ranked"]
-    factor = _OVERFETCH_FACTOR
+    factor = record.get("hybrid_overfetch_factor", _OVERFETCH_FACTOR)
     refetch_count = 0
     while True:
         pool = top_k * factor
@@ -195,10 +195,15 @@ VARIANTS: tuple[Variant, ...] = (
 )
 
 
-def applicable(variant: Variant, depth: int) -> bool:
-    """기록 깊이가 변형이 필요로 하는 풀 이상이면 True(current 계열은 top_k x 6 이상)."""
+def record_factor(records: list[dict]) -> int:
+    """레코드들이 기록한 hybrid_overfetch_factor 중 가장 큰 값(기록이 없으면 3)."""
+    return max((r.get("hybrid_overfetch_factor", _OVERFETCH_FACTOR) for r in records), default=_OVERFETCH_FACTOR)
+
+
+def applicable(variant: Variant, depth: int, factor: int = _OVERFETCH_FACTOR) -> bool:
+    """기록 깊이가 변형이 필요로 하는 풀 이상이면 True(current 계열은 top_k x factor x 2 이상, 기본 factor 3이면 x 6)."""
     if variant.kind == "current":
-        return depth >= variant.top_k * _OVERFETCH_FACTOR * 2
+        return depth >= variant.top_k * min(factor * 2, _OVERFETCH_MAX_FACTOR)
     if variant.pool is None:
         return True
     return depth >= variant.pool
@@ -318,9 +323,9 @@ def select_records(records: list[dict], include_holdout: bool = False) -> list[d
     return [r for r in records if r.get("split") in _TUNE_SPLITS]
 
 
-def _pool_label(variant: Variant) -> str:
+def _pool_label(variant: Variant, factor: int = _OVERFETCH_FACTOR) -> str:
     if variant.kind == "current":
-        return f"{variant.top_k * _OVERFETCH_FACTOR}(재조회 {variant.top_k * _OVERFETCH_FACTOR * 2})"
+        return f"{variant.top_k * factor}(재조회 {variant.top_k * min(factor * 2, _OVERFETCH_MAX_FACTOR)})"
     if variant.kind == "union":
         return f"{variant.pool}+벡터"
     return "전체" if variant.pool is None else str(variant.pool)
@@ -356,8 +361,9 @@ def render_pool_sim_markdown(
     if corpus_chunks is not None:
         lines.append(f"코퍼스 청크 {corpus_chunks}")
 
-    ran = [v for v in VARIANTS if applicable(v, depth)]
-    skipped = [v.name for v in VARIANTS if not applicable(v, depth)]
+    factor = record_factor(records)
+    ran = [v for v in VARIANTS if applicable(v, depth, factor)]
+    skipped = [v.name for v in VARIANTS if not applicable(v, depth, factor)]
     metrics = {v.name: compute_metrics(apply_variant(selected, v), k=v.top_k) for v in ran}
 
     lines += [
@@ -368,7 +374,7 @@ def render_pool_sim_markdown(
     for v in ran:
         o = metrics[v.name]["overall"]
         lines.append(
-            f"| {v.name} | {v.group} | {_pool_label(v)} | {v.top_k} | {_fmt(o['recall_at_k'])} "
+            f"| {v.name} | {v.group} | {_pool_label(v, factor)} | {v.top_k} | {_fmt(o['recall_at_k'])} "
             f"| {_fmt(o['chunk_recall_at_k'])} | {_fmt(o['chunk_mrr'], pct=False)} "
             f"| {_fmt(o['chunk_hit_at_1'])} |"
         )

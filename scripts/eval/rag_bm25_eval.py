@@ -197,7 +197,7 @@ def collect_fused_records(
 ) -> list[dict]:
     """캐시의 벡터 순위에 지금 코드의 BM25 목록을 병합한 하이브리드 레코드를 반환합니다.
 
-    케이스는 id로 캐시와 맞추며 없으면 ValueError입니다. 풀 크기는 레코드의 retrieve_k x 3(없으면 top_k x 3),
+    케이스는 id로 캐시와 맞추며 없으면 ValueError입니다. 풀 크기는 레코드의 retrieve_k x hybrid_overfetch_factor(없으면 x 3, retrieve_k도 없으면 top_k),
     결과 수는 retrieve_k(없으면 top_k)이고 BM25 순위는 0부터입니다. 항목의 정답 문구 적중은 지금 코퍼스의
     content로 다시 계산합니다.
     """
@@ -213,8 +213,9 @@ def collect_fused_records(
     for case in cases:
         cache_record = by_id[case.id]
         retrieve_k = cache_record.get("retrieve_k") or top_k
-        # 풀 배율은 rag_pool_sim이 검색 코드의 값과 같다고 테스트로 고정한 상수를 씁니다.
-        pool = retrieve_k * _OVERFETCH_FACTOR
+        # 풀 배율은 레코드가 기록한 hybrid_overfetch_factor를, 없으면 rag_pool_sim이 검색 코드의 값과
+        # 같다고 테스트로 고정한 상수를 씁니다.
+        pool = retrieve_k * cache_record.get("hybrid_overfetch_factor", _OVERFETCH_FACTOR)
 
         def hits_of(doc_key: str, chunk_index: int, case=case) -> list[int]:
             return substring_hits_for_chunk(content_of[(doc_key, chunk_index)], case.expected_substrings)

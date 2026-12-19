@@ -288,6 +288,30 @@ def test_fuse_with_matches_hybrid_retrieved(dump_records, struct_corpus, tmp_pat
     assert meta["include_holdout"] is True
 
 
+def test_fuse_with_pool_uses_record_overfetch_factor(dump_records, struct_corpus, tmp_path, monkeypatch):
+    pools = []
+    real_fuse = rag_bm25_eval.fuse
+
+    def spy(vector, bm25, *, pool, top_k, **kwargs):
+        pools.append(pool)
+        return real_fuse(vector, bm25, pool=pool, top_k=top_k, **kwargs)
+
+    monkeypatch.setattr(rag_bm25_eval, "fuse", spy)
+
+    def run(records, name):
+        pools.clear()
+        cache = _save_dump_cache(tmp_path, records, len(struct_corpus), name=f"{name}.jsonl")
+        out = tmp_path / f"{name}-out.jsonl"
+        args = _struct_args("--fuse-with", str(cache), "--include-holdout", "--out", str(out))
+        assert _run_main(args) == 0
+        return list(pools)
+
+    k = dump_records[0]["retrieve_k"]
+    assert set(run(dump_records, "plain")) == {k * 3}
+    one = [{**r, "hybrid_overfetch_factor": 1} for r in dump_records]
+    assert set(run(one, "one")) == {k}
+
+
 def test_fuse_with_error_paths(dump_records, struct_corpus, tmp_path, capsys):
     n = len(struct_corpus)
     out = tmp_path / "x.jsonl"

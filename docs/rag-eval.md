@@ -149,11 +149,11 @@ PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jso
 **기록 (`--dump-ranks`)**
 
 - 케이스마다 벡터와 BM25 후보 목록을 N건(값을 생략하면 60)까지 저장한다. 접근 제어로 거르기 **전**의 목록이고, 걸러지는 청크는 `allowed: false`로 표시한다.
-- 추가되는 레코드 필드: `vector_ranked`(`doc_key`, `chunk_index`, `allowed`, `substring_hits`, `score`), `bm25_ranked`(같은 키 + `rank`), `retrieve_k`, `acl_restricted`. `retrieved`·`reranked` 항목에는 `chunk_index`가 붙는다. 청크 원문은 저장하지 않는다.
+- 추가되는 레코드 필드: `vector_ranked`(`doc_key`, `chunk_index`, `allowed`, `substring_hits`, `score`), `bm25_ranked`(같은 키 + `rank`), `retrieve_k`, `hybrid_overfetch_factor`, `acl_restricted`. `retrieved`·`reranked` 항목에는 `chunk_index`가 붙는다. 청크 원문은 저장하지 않는다.
 - 청크는 `doc_key` + `chunk_index`로 식별한다. DB의 청크 id는 실행마다 달라지지만 이 쌍은 청커가 같으면 실행이 달라도 같은 청크를 가리킨다.
-- N은 `retrieve_k × 6` 이상이어야 한다(`--rerank`면 `retrieve_k`는 `RERANK_CANDIDATES`). 접근 제어 재조회가 풀을 두 배로 늘리기 때문이다. 모자라면 인자 오류로 끝난다.
+- N은 `retrieve_k × min(HYBRID_OVERFETCH_FACTOR × 2, 12)` 이상이어야 한다(기본 배수 3이면 `retrieve_k × 6`, `--rerank`면 `retrieve_k`는 `RERANK_CANDIDATES`). 접근 제어 재조회가 풀 배수를 두 배로 늘리기 때문이다. 모자라면 인자 오류로 끝난다.
 - `BM25_ENABLED=false`에서는 쓸 수 없다. 벡터 단독 수치는 모의에서 나온다.
-- `.meta.json`에 `dump_ranks`, `retrieve_k`, `corpus_chunks`가 추가된다.
+- `.meta.json`에 `dump_ranks`, `retrieve_k`, `hybrid_overfetch_factor`, `corpus_chunks`가 추가된다. 오프라인 모의(`--pool-sim`, `--fuse-with`)는 레코드의 `hybrid_overfetch_factor`로 그 실행의 풀을 재현하고, 필드가 없는 기존 캐시는 3으로 본다.
 - 옵션을 쓰지 않으면 레코드, 메타, 리포트는 이전과 같다.
 
 **모의 (`--pool-sim`)**
@@ -391,7 +391,7 @@ s023은 정답 문구를 2개에서 1개로 줄였다. 지금 셋에는 정답 �
 - `tests/test_rag_docset_struct.py`의 `test_dataset_frozen`이 건수와 이 값을 고정한다. 문서, 커밋, 케이스 중 하나라도 바꾸면 테스트가 실패한다.
 - 기준선과 최종 측정은 이 값이 같은 실행끼리만 비교한다. 데이터셋을 바꿔야 하면 기준선부터 다시 잰다.
 
-`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `chunker_version`, `chunk_context_bm25`, `top_k`, `rerank`, `access_filter`, `embed_retries`, `embed_retry_count`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
+`--live`는 결과 jsonl 옆에 `<out>.meta.json`을 쓴다. 키: `doc_type_mode`, `manifest`, `cases`, `dataset_sha256`, `git_sha`, `chunker_version`, `chunk_context_bm25`, `git_chunk_context_body`, `top_k`, `rerank`, `access_filter`, `embed_retries`, `embed_retry_count`, `created_at`, `seeding`(`chunks_by_source_type`, `embedding_provider_tokens`).
 
 ### 오프라인 보존율 (이번 변경 기준)
 
