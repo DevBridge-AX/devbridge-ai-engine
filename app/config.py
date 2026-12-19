@@ -148,6 +148,17 @@ class Settings(BaseSettings):
     local_rerank_batch_size: int = Field(16, ge=1)
     local_rerank_max_length: int = Field(512, ge=16)
 
+    # 질의 변환 (기본 off). 켜면 검색 직전에 경량 LLM을 1회 호출한다. 시맨틱 캐시 hit 시에는 호출하지 않는다.
+    # multi_query=원래 질의에 표현만 바꾼 질의를 더해 각각 검색한 뒤 RRF로 합침,
+    # hyde=질문에 답하는 가상 문서 단락을 만들어 그 임베딩으로 벡터 검색(BM25는 원래 질문 사용)
+    query_transform_mode: Literal["off", "multi_query", "hyde"] = "off"
+    query_transform_model: str = "gemini-2.5-flash-lite"
+    # multi_query 모드에서 추가로 만드는 질의 수
+    query_transform_variants: int = Field(3, ge=1, le=5)
+    # 초과 시 원래 질의로만 검색(fail-open)
+    query_transform_timeout_seconds: float = 3.0
+    query_transform_max_tokens: int = 256
+
     # 청크 문맥 보강 임베딩 (기본 off). 켜면 문서 인덱싱 시 청크마다 LLM이 문맥 1~2문장을 생성해
     # 임베딩 입력 앞에만 붙인다(document_chunks.content 원문은 불변). 청크 수만큼 LLM 호출이 추가된다.
     chunk_context_enabled: bool = False
