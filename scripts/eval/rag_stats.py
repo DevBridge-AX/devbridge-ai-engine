@@ -8,7 +8,7 @@ app, DB, 네트워크에 접근하지 않습니다. 입력은 rag_eval.py가 --o
 - 케이스별 점수(청크/문서 recall, MRR, hit@1)를 뽑아 평균과 95% 신뢰구간(mean_ci)을 구합니다.
 - 두 조건(A, B)을 같은 케이스에서 짝지어 차이(B-A)의 신뢰구간, 개선/악화/동일 건수,
   부호검정 p값(paired_diff)을 구합니다.
-- 조건은 기록된 retrieved/reranked 외에 --dump-ranks 캐시의 vector_ranked / bm25_ranked로
+- 조건은 기록된 retrieved/reranked/transformed 외에 --dump-ranks 캐시의 vector_ranked / bm25_ranked로
   벡터 단독 / BM25 단독 / 하이브리드를 오프라인에서 다시 계산해 쓸 수 있습니다.
   같은 파일 하나에 서로 다른 변형을 지정해 비교할 수도 있습니다.
 
@@ -40,7 +40,7 @@ from scripts.eval.rag_pool_sim import Variant, apply_variant, select_records  # 
 
 METRICS = ("chunk_recall", "chunk_mrr", "chunk_hit1", "doc_recall", "doc_mrr", "doc_hit1")
 _PCT_METRICS = ("chunk_recall", "chunk_hit1", "doc_recall", "doc_hit1")
-VARIANT_CHOICES = ("recorded", "reranked", "vector", "bm25", "hybrid")
+VARIANT_CHOICES = ("recorded", "reranked", "transformed", "vector", "bm25", "hybrid")
 _TIE_EPS = 1e-12
 
 
@@ -263,6 +263,13 @@ def _resolve_variant(records: list[dict], variant: str, pool: int, top_k: int, p
         return records, "retrieved"
     if variant == "reranked":
         return records, "reranked"
+    if variant == "transformed":
+        if not any("transformed" in r for r in records):
+            raise StatsError(
+                f"{path}에 transformed 결과가 없어 'transformed' 변형을 계산할 수 없습니다. "
+                "rag_eval.py --live --query-transform으로 다시 수집하세요."
+            )
+        return records, "transformed"
     if not all("vector_ranked" in r and "bm25_ranked" in r for r in records):
         raise StatsError(
             f"{path}에 순위 목록(vector_ranked/bm25_ranked)이 없어 '{variant}' 변형을 계산할 수 없습니다. "

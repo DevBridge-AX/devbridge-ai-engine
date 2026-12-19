@@ -202,3 +202,25 @@ def test_cli_errors(tmp_path, capsys):
     assert "찾을 수 없습니다" in capsys.readouterr().err
     assert st.main([str(path), "--metrics", "bogus"]) == 1
     assert "알 수 없는 지표" in capsys.readouterr().err
+
+
+def test_transformed_variant_uses_transformed_source(tmp_path):
+    base = _rec("a", {3})
+    transformed = _rec("a", {1})["retrieved"]
+    records = [{**base, "transformed": transformed}]
+    path = tmp_path / "a.jsonl"
+    _write(path, records)
+
+    eval_records, source = st._resolve_variant(records, "transformed", 15, 5, path)
+    assert source == "transformed"
+    assert st.case_scores(eval_records, "chunk_hit1", source=source) == {"a": 1.0}
+    assert st.case_scores(records, "chunk_hit1") == {"a": 0.0}
+
+
+def test_transformed_variant_errors_when_absent(tmp_path, capsys):
+    path = tmp_path / "a.jsonl"
+    _write(path, [_rec("a", {1})])
+    with pytest.raises(st.StatsError, match="transformed"):
+        st._resolve_variant([_rec("a", {1})], "transformed", 15, 5, path)
+    assert st.main([str(path), "--a-variant", "transformed"]) == 1
+    assert "transformed" in capsys.readouterr().err
