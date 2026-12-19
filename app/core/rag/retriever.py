@@ -20,6 +20,8 @@ RRF 병합 전에 document_chunks의 task_id/sensitivity_level 스냅샷으로 �
 관측성: timer(app.core.metrics.StageTimer)가 주어지면 embed_ms/bm25_ms/vector_ms/
 acl_filter_ms 구간과 acl_refetch_count(0/1) 필드를 기록합니다. 미전달 시(None) 기존 동작과 동일합니다.
 
+overfetch 배수의 시작값은 settings.hybrid_overfetch_factor(기본 3)입니다.
+
 ACL 재조회: 필터 후 결과가 top_k 미만이고 필터 전 후보 페이지가 가득 찼다면(더 있을 수 있음)
 overfetch 배수를 2배(상한 12)로 늘려 1회만 재검색합니다. 쿼리 임베딩은 재사용합니다.
 """
@@ -101,7 +103,7 @@ async def retrieve(
             query, workspace_id, db, top_k, access, timer, query_embedding
         )
 
-    factor = _OVERFETCH_FACTOR
+    factor = getattr(settings, "hybrid_overfetch_factor", _OVERFETCH_FACTOR)
     overfetch_k = top_k * factor
     restricted = access is not None and not access.is_unrestricted
 
