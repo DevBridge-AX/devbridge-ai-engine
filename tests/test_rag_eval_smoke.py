@@ -730,3 +730,41 @@ def test_pool_sim_matches_retrieve_on_acl_refetch(monkeypatch, tmp_path):
             changed += pairs(first) != pairs(sim.fuse(vector, bm25, pool=pool * 2, top_k=_TOP_K))
     assert refetched > 0 and changed > 0
     assert sim.consistency(records) == []
+
+
+def test_main_live_rerank_local_meta_without_api_key(monkeypatch, tmp_path):
+    """RERANK_PROVIDER=local이면 리랭크에 API가 필요 없고, 메타에 제공자·실사용 모델·후보 수가 남는다."""
+    from app.core.rag import local_reranker
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+    monkeypatch.setenv("RERANK_PROVIDER", "local")
+    monkeypatch.setenv("LOCAL_RERANK_MODEL", "fake/reranker")
+    monkeypatch.setenv("GMS_API_KEY", "")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("RUN_LIVE_LLM", "1")
+    get_settings.cache_clear()
+    monkeypatch.setattr(
+        local_reranker, "score_pairs", lambda q, passages, model, **kw: [float(i) for i in range(len(passages))]
+    )
+    out = tmp_path / "rag.jsonl"
+
+    # _live_enabled를 패치하지 않아 실제 게이트(키 없음 + 로컬 임베딩)를 통과해야 한다.
+    assert rag_eval.main(["--live", "--limit", "3", "--rerank", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["rerank"] is True
+    assert meta["rerank_provider"] == "local"
+    assert meta["rerank_model"] == "fake/reranker"
+    assert meta["rerank_candidates"] == get_settings().rerank_candidates
+    assert any(r["rerank_stage"] == "applied" for r in rag_eval.load_cache(out))
+
+
+def test_main_live_without_rerank_meta_has_no_rerank_keys(monkeypatch, tmp_path):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag.jsonl"
+
+    assert rag_eval.main(["--live", "--limit", "3", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["rerank"] is False
+    assert not ({"rerank_provider", "rerank_model", "rerank_candidates"} & meta.keys())

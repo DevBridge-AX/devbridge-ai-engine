@@ -7,7 +7,9 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   --manifest / --cases 로 다른 문서 셋·케이스 파일을 지정할 수 있습니다.
 - --rerank: --live와 함께 쓰며 settings.rerank_enabled(RERANK_ENABLED=true)가 켜져 있어야 합니다.
   retrieve(top_k=max(top_k, rerank_candidates)) 후 reranker.rerank를 호출해 레코드에 retrieved(후보 전체,
-  원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다. 케이스당 LLM 호출이 1회 추가됩니다.
+  원래 순서)와 reranked(상위 top_k), rerank_stage, rerank_latency_ms를 함께 저장합니다. RERANK_PROVIDER=llm(기본)이면
+  케이스당 LLM 호출이 1회 추가되고, RERANK_PROVIDER=local이면 로컬 CrossEncoder로 채점해 API 호출이 없습니다.
+  메타 파일에 rerank_provider, rerank_model(실제 사용 모델), rerank_candidates가 남습니다.
 - --no-access-filter: --live와 함께 쓰며 모든 케이스를 전체 권한으로 검색합니다(접근 제어가 없을 때의 기준선 측정용).
   채점은 케이스의 forbidden_doc_keys 그대로라 ACL leak 열이 "필터가 없으면 노출되는 케이스 수"가 됩니다.
   레코드에 access_filter=false가 추가되고 메타 파일의 access_filter도 false가 됩니다.
@@ -567,6 +569,19 @@ def _chunk_settings_meta() -> dict:
     }
 
 
+def _rerank_settings_meta() -> dict:
+    """--rerank 실행의 메타 필드(rerank_provider, 실제 쓰인 리랭크 모델, rerank_candidates)."""
+    from app.config import get_settings
+
+    settings = get_settings()
+    local = settings.rerank_provider == "local"
+    return {
+        "rerank_provider": settings.rerank_provider,
+        "rerank_model": settings.local_rerank_model if local else settings.rerank_model,
+        "rerank_candidates": settings.rerank_candidates,
+    }
+
+
 def _bm25_tokenizer_name(args) -> str:
     """--bm25-only에서 실제로 쓰는 토크나이저 이름(--tokenizer가 있으면 그 값, 없으면 설정값)."""
     from app.config import get_settings
@@ -723,7 +738,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--rerank",
         action="store_true",
-        help="--live 시 리랭크 결과(reranked)도 수집. RERANK_ENABLED=true 필요(LLM 호출 발생).",
+        help="--live 시 리랭크 결과(reranked)도 수집. RERANK_ENABLED=true 필요(RERANK_PROVIDER=llm이면 LLM 호출 발생, local이면 API 호출 없음).",
     )
     parser.add_argument(
         "--rerank-interval",
@@ -951,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
             **_chunk_settings_meta(),
             "top_k": args.top_k,
             "rerank": bool(args.rerank),
+            **(_rerank_settings_meta() if args.rerank else {}),
             "access_filter": not args.no_access_filter,
             "embed_retries": args.embed_retries,
             "embed_retry_count": seeding_stats.get("embed_retry_count", 0),
