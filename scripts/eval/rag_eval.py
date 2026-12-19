@@ -11,6 +11,9 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   RERANK_PROVIDER=local이면 reranked 항목 순서대로 리랭커 점수 rerank_scores도 저장합니다(그 외에는 null). RERANK_PROVIDER=llm(기본)이면
   케이스당 LLM 호출이 1회 추가되고, RERANK_PROVIDER=local이면 로컬 CrossEncoder로 채점해 API 호출이 없습니다.
   메타 파일에 rerank_provider, rerank_model(실제 사용 모델), rerank_candidates가 남습니다.
+- --query-transform-file PATH: --query-transform과 함께 쓰며 질의 변환 모델 호출 대신 모델 출력 파일(JSONL)에서 읽습니다
+  (scripts/eval/rag_offline_llm.py). 메타 파일에 query_transform_source, query_transform_file_sha256,
+  query_transform_file_models가 남고 query_transform_model은 파일의 모델 라벨로 바뀝니다.
 - --query-transform: --live와 함께 쓰며 settings.query_transform_mode가 multi_query 또는 hyde여야 합니다
   (QUERY_TRANSFORM_MODE). 기존 기준선 검색(원래 질문, retrieved)은 그대로 두고, 케이스마다
   query_transform.transform(질문)을 호출해 변환 질의로 다시 검색한 결과를 transformed에 같은 형식으로 저장하며
@@ -655,6 +658,18 @@ def _query_transform_settings_meta() -> dict:
     }
 
 
+def _query_transform_file_meta(path: Path, stats) -> dict:
+    """--query-transform-file 실행의 메타 필드. 설정 모델은 호출되지 않았으므로 파일의 모델 라벨로 덮어씁니다."""
+    models = stats.sorted_models
+    return {
+        "query_transform_source": "file",
+        "query_transform_file": str(path),
+        "query_transform_file_sha256": stats.sha256,
+        "query_transform_file_models": models,
+        "query_transform_model": ",".join(models),
+    }
+
+
 def _bm25_tokenizer_name(args) -> str:
     """--bm25-only에서 실제로 쓰는 토크나이저 이름(--tokenizer가 있으면 그 값, 없으면 설정값)."""
     from app.config import get_settings
@@ -819,6 +834,12 @@ def main(argv: list[str] | None = None) -> int:
         help="--live 시 질의 변환 검색 결과(transformed)도 수집. QUERY_TRANSFORM_MODE=multi_query|hyde 필요(케이스당 LLM 호출 1회 추가).",
     )
     parser.add_argument(
+        "--query-transform-file",
+        type=Path,
+        default=None,
+        help="--query-transform 시 질의 변환 모델 호출 대신 미리 만든 모델 출력 파일(JSONL)에서 읽습니다(API 호출 없음).",
+    )
+    parser.add_argument(
         "--rerank-interval",
         type=float,
         default=0.0,
@@ -916,6 +937,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
     if args.query_transform and not args.live:
         parser.error("--query-transform은 --live와 함께만 사용할 수 있습니다.")
+    if args.query_transform_file and not args.query_transform:
+        parser.error("--query-transform-file은 --query-transform과 함께만 사용할 수 있습니다.")
     if args.no_access_filter and not args.live:
         parser.error("--no-access-filter는 --live와 함께만 사용할 수 있습니다.")
     if args.embed_retries < 0:
@@ -1028,23 +1051,29 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         seeding_stats: dict = {}
-        records = asyncio.run(
-            _collect_records(
-                args.limit,
-                args.top_k,
-                args.manifest,
-                args.cases,
-                rerank=args.rerank,
-                rerank_interval=args.rerank_interval,
-                rerank_retries=args.rerank_retries,
-                query_transform=args.query_transform,
-                force_doc_type=args.force_doc_type,
-                seeding_stats=seeding_stats,
-                dump_ranks=args.dump_ranks,
-                no_access_filter=args.no_access_filter,
-                embed_retries=args.embed_retries,
+        replay_stats = None
+        with contextlib.ExitStack() as stack:
+            if args.query_transform_file:
+                from scripts.eval.rag_offline_llm import patch_query_transform_from_file
+
+                replay_stats = stack.enter_context(patch_query_transform_from_file(args.query_transform_file))
+            records = asyncio.run(
+                _collect_records(
+                    args.limit,
+                    args.top_k,
+                    args.manifest,
+                    args.cases,
+                    rerank=args.rerank,
+                    rerank_interval=args.rerank_interval,
+                    rerank_retries=args.rerank_retries,
+                    query_transform=args.query_transform,
+                    force_doc_type=args.force_doc_type,
+                    seeding_stats=seeding_stats,
+                    dump_ranks=args.dump_ranks,
+                    no_access_filter=args.no_access_filter,
+                    embed_retries=args.embed_retries,
+                )
             )
-        )
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         out_path = args.out or _DEFAULT_CACHE_DIR / f"rag-{stamp}.jsonl"
         save_cache(out_path, records)
@@ -1059,6 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
             "rerank": bool(args.rerank),
             **(_rerank_settings_meta() if args.rerank else {}),
             **(_query_transform_settings_meta() if args.query_transform else {}),
+            **(_query_transform_file_meta(args.query_transform_file, replay_stats) if replay_stats else {}),
             "access_filter": not args.no_access_filter,
             "embed_retries": args.embed_retries,
             "embed_retry_count": seeding_stats.get("embed_retry_count", 0),
@@ -1074,6 +1104,11 @@ def main(argv: list[str] | None = None) -> int:
             meta["retrieve_k"] = retrieve_k
             meta["corpus_chunks"] = sum(by_type.values()) if by_type else None
         _meta_path(out_path).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if replay_stats is not None:
+            print(
+                f"질의 변환 파일 조회: 적중 {replay_stats.hits}건, 없음 {replay_stats.misses}건",
+                file=sys.stderr,
+            )
         print(f"수집 완료: {len(records)}건 -> {out_path}\n")
         print(_render_report(records, args.top_k))
         return 0
