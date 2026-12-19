@@ -333,3 +333,19 @@ def test_doc_group_of_known_prefix(group):
 @pytest.mark.parametrize("note", ["short: 설명", "설명 문구만 있음", "long 설명: 접두사 아님", "", ":long"])
 def test_doc_group_of_unknown_or_no_colon(note):
     assert doc_group_of(_entry_with_note(note)) is None
+
+
+def test_load_manifest_rejects_git_commit_with_task(tmp_path):
+    item = {
+        "doc_key": "c1", "file": "commits.json", "title": "t", "document_type": "git_commit",
+        "task_id": "task-x", "sensitivity_level": "normal", "topic": "t",
+        "source_kind": "git_commit", "commit_hash": "abc",
+    }
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps([item]), encoding="utf-8")
+    with pytest.raises(ValueError, match="task_id"):
+        load_manifest(path)
+
+    item["task_id"] = None
+    path.write_text(json.dumps([item]), encoding="utf-8")
+    assert load_manifest(path)[0].task_id is None

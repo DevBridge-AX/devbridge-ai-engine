@@ -164,6 +164,11 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> list[DocEntry]:
             raise ValueError(f"{path}[{i}]: 알 수 없는 sensitivity_level {entry.sensitivity_level!r}")
         if entry.source_kind == "git_commit" and not entry.commit_hash:
             raise ValueError(f"{path}[{i}]: git_commit 항목은 commit_hash가 필요합니다.")
+        if entry.source_kind == "git_commit" and entry.task_id is not None:
+            raise ValueError(
+                f"{path}[{i}]: git_commit 항목에는 task_id를 줄 수 없습니다. "
+                "커밋은 워크스페이스 공용 지식으로 인덱싱되어(task_id=NULL) task를 지정해도 적용되지 않습니다."
+            )
         if entry.doc_key in seen:
             raise ValueError(f"{path}[{i}]: 중복된 doc_key {entry.doc_key!r}")
         seen.add(entry.doc_key)

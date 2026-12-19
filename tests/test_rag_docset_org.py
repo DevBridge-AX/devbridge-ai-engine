@@ -51,8 +51,8 @@ _SEED_CATEGORIES = {
     "out_of_corpus": 32,
     "code_block": 17,
 }
-_FROZEN_CASES_SHA256 = "1103b18d6bb19424cc8050c8b1e948acd50f0ef3b5f39012801314c03107352b"
-_FROZEN_ACL_SHA256 = "96a59b0a965987eb5ce1753d0547a10c3715f3d214a16462b5ef7d7955f3fee5"
+_FROZEN_CASES_SHA256 = "1ce81270ab5e07acf86b852b267aa1f8b495975aac99103f8f55a21efd697fb6"
+_FROZEN_ACL_SHA256 = "702202011a63b65bb96b550d82fbb4d0ecb741c93d312bf50c5cd8dc8a5c49ef"
 _FROZEN_ANSWERS_SHA256 = "442d1eda54551270ef6532b987316006bf94e666d0f5c88942f89e99bd2b9aaf"
 
 
@@ -114,6 +114,12 @@ def test_manifest_composition(entries, documents):
         assert groups == {"long": 2, "mid": 10, "txt": 3}, team
     commits = [e for e in entries if e.source_kind == "git_commit"]
     assert all(e.doc_key.startswith("dev-commit-") and e.note.startswith("git:") for e in commits)
+
+
+def test_commits_are_workspace_public(entries):
+    commits = [e for e in entries if e.source_kind == "git_commit"]
+    assert len(commits) == 24
+    assert all(e.task_id is None for e in commits)
 
 
 def test_restricted_documents(documents):
@@ -260,20 +266,35 @@ def test_acl_cases(cases, acl_cases, by_key):
             assert doc_allowed(by_key[key], c.access), c.id
         for key in c.forbidden_doc_keys:
             assert not doc_allowed(by_key[key], c.access), c.id
-        match = re.search(r"derived=([\w-]+); (allow|deny)", c.note)
+        match = re.search(r"derived=([\w-]+); (allow|deny|public-commit)", c.note)
         assert match, (c.id, c.note)
         seed = main_by_id.get(match.group(1))
         assert seed is not None, c.id
         assert c.question == seed.question and c.split == seed.split, c.id
-        if match.group(2) == "allow":
+        if match.group(2) in ("allow", "public-commit"):
             assert c.expected_doc_keys and not c.forbidden_doc_keys, c.id
         else:
             assert not c.expected_doc_keys and c.forbidden_doc_keys, c.id
         modes[(c.id.rsplit("-", 1)[0], match.group(2))] += 1
-    # allow/deny는 (파생 케이스, 종류)마다 한 쌍
+    # 문서는 (파생 케이스)마다 allow/deny 한 쌍, 커밋은 allow/public-commit 한 쌍
     prefixes = {c.id.rsplit("-", 1)[0] for c in acl_cases}
     for prefix in prefixes:
-        assert modes[(prefix, "allow")] == modes[(prefix, "deny")] == 1, prefix
+        if prefix.startswith("acl-commits-"):
+            assert modes[(prefix, "allow")] == modes[(prefix, "public-commit")] == 1, prefix
+            assert modes[(prefix, "deny")] == 0, prefix
+        else:
+            assert modes[(prefix, "allow")] == modes[(prefix, "deny")] == 1, prefix
+
+
+def test_acl_commit_other_task_cases_expect_commit(acl_cases, by_key):
+    others = [c for c in acl_cases if c.id.endswith("-t-other")]
+    assert len(others) == 7
+    assert not [c for c in acl_cases if c.id.endswith("-t-deny") and c.id.startswith("acl-commits-")]
+    for c in others:
+        assert len(c.expected_doc_keys) == 1, c.id
+        assert by_key[c.expected_doc_keys[0]].source_kind == "git_commit", c.id
+        assert c.forbidden_doc_keys == [], c.id
+        assert c.access.accessible_task_ids, c.id
 
 
 # ---------------------------------------------------------------------------
