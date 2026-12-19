@@ -118,14 +118,18 @@ def save_cache(path: Path, records: list[dict]) -> None:
 
 
 def _live_enabled() -> bool:
-    """RUN_LIVE_LLM=1 AND settings.gms_api_key 비어있지 않음(grounding_eval과 동일 게이트)."""
+    """RUN_LIVE_LLM=1 AND settings.gms_api_key 비어있지 않음(grounding_eval과 동일 게이트).
+
+    embedding_provider=local이면 임베딩에 API 키가 필요 없으므로 RUN_LIVE_LLM=1만 확인합니다.
+    """
     import os
 
     if os.environ.get("RUN_LIVE_LLM") != "1":
         return False
     from app.config import get_settings
 
-    return bool(get_settings().gms_api_key)
+    settings = get_settings()
+    return settings.embedding_provider == "local" or bool(settings.gms_api_key)
 
 
 # 임베딩 429 재시도의 기본 대기 초(15, 30, 60, 60...). 테스트에서 0으로 바꿔 실제 대기를 피한다.
@@ -549,7 +553,7 @@ def _render_report(records: list[dict], k: int) -> str:
 
 
 def _chunk_settings_meta() -> dict:
-    """메타 파일에 적는 청킹·색인 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_MODE, CHUNK_CONTEXT_BM25, BM25_TOKENIZER)."""
+    """메타 파일에 적는 청킹·색인·임베딩 관련 설정값(CHUNKER_VERSION, CHUNK_CONTEXT_MODE, CHUNK_CONTEXT_BM25, BM25_TOKENIZER, EMBEDDING_PROVIDER, EMBEDDING_MODEL)."""
     from app.config import effective_chunk_context_mode, get_settings
 
     settings = get_settings()
@@ -558,6 +562,8 @@ def _chunk_settings_meta() -> dict:
         "chunk_context_mode": effective_chunk_context_mode(settings),
         "chunk_context_bm25": bool(settings.chunk_context_bm25),
         "bm25_tokenizer": settings.bm25_tokenizer,
+        "embedding_provider": settings.embedding_provider,
+        "embedding_model": settings.embedding_model,
     }
 
 
@@ -912,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
         if not _live_enabled():
             print(
                 "RUN_LIVE_LLM=1 과 비어있지 않은 GMS_API_KEY가 필요합니다 (docs/rag-eval.md 참고). "
-                "임베딩 API를 실제 호출합니다.",
+                "임베딩 API를 실제 호출합니다. EMBEDDING_PROVIDER=local이면 GMS_API_KEY는 필요 없습니다.",
                 file=sys.stderr,
             )
             return 1
