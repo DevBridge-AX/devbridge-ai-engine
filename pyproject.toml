@@ -26,6 +26,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
 ]
 kiwi = ["kiwipiepy>=0.18"]
+local-embed = ["sentence-transformers>=3.0"]
 
 [build-system]
 requires = ["setuptools>=68.0"]
