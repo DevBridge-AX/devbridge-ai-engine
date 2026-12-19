@@ -146,6 +146,7 @@ async def test_total_tokens_uses_config_constant(monkeypatch):
     from app.core.embeddings import embedder
 
     custom_settings = SimpleNamespace(
+        embedding_provider="gemini",
         gemini_base_url="https://gms.example.com/gemini",
         embedding_model="fake-embedding-model",
         embedding_model_version="v9",

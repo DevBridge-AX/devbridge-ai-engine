@@ -26,13 +26,21 @@ taskType (선택):
   요청 본문에 taskType 필드를 넣지 않아 기존 동작과 동일합니다.
 - 질의 측 호출부는 query_embed_kwargs()로 settings.embedding_query_task_type을 전달합니다
   (설정이 None이면 인자를 아예 넘기지 않음). 문서 인덱싱 호출부는 taskType을 쓰지 않습니다.
+
+로컬 제공자 (settings.embedding_provider == "local"):
+- sentence-transformers 모델(settings.embedding_model, 예: BAAI/bge-m3)로 이 프로세스 안에서 임베딩을
+  만들며 API를 호출하지 않습니다(app/core/embeddings/local_embedder.py). 기본값 "gemini"에서는 위 Gemini 경로 그대로입니다.
+- task_type은 허용 값 검증만 하고 인코딩에는 쓰지 않습니다(로컬 모델에는 taskType이 없음). 결과의 task_type에는 받은 값을 그대로 담습니다.
+- 과금 대상이 아니라 total_tokens는 0이며 token_source는 "local", provider_tokens는 None입니다.
 """
 
+import asyncio
 from dataclasses import dataclass
 
 import httpx
 
 from app.config import EMBEDDING_TASK_TYPES, EmbeddingTaskType, get_settings
+from app.core.embeddings.local_embedder import encode_local
 
 __all__ = [
     "EMBEDDING_TASK_TYPES",
@@ -81,6 +89,24 @@ async def embed_texts(texts: list[str], task_type: str | None = None) -> EmbedRe
         )
 
     settings = get_settings()
+    if settings.embedding_provider == "local":
+        local_embeddings = await asyncio.to_thread(
+            encode_local,
+            texts,
+            settings.embedding_model,
+            device=settings.local_embedding_device,
+            batch_size=settings.local_embedding_batch_size,
+        )
+        return EmbedResult(
+            embeddings=local_embeddings,
+            embedding_model=settings.embedding_model,
+            embedding_model_version=settings.embedding_model_version,
+            total_tokens=0.0,
+            token_source="local",
+            provider_tokens=None,
+            task_type=task_type,
+        )
+
     url = f"{settings.gemini_base_url}/models/{settings.embedding_model}:batchEmbedContents"
     headers = {
         "Content-Type": "application/json",

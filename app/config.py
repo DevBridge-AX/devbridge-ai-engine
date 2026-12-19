@@ -61,6 +61,13 @@ class Settings(BaseSettings):
     # Gemini Embedding via GMS
     embedding_model: str = "gemini-embedding-2"
     embedding_model_version: str = "v1"
+    # 임베딩 제공자. local이면 sentence-transformers로 이 프로세스 안에서 임베딩을 만들고 API를 호출하지 않으며,
+    # 모델 이름은 embedding_model(예: BAAI/bge-m3)을 쓴다. 벡터 차원이 달라지므로 기존 벡터스토어와 섞어 쓸 수 없다(재임베딩 필요).
+    # 선택 의존성(local-embed 그룹)이 필요하다.
+    embedding_provider: Literal["gemini", "local"] = "gemini"
+    # local 제공자의 실행 장치(cpu/mps/cuda 등). None이면 라이브러리가 자동 선택한다.
+    local_embedding_device: str | None = None
+    local_embedding_batch_size: int = 16
 
     # Gemini Embedding API는 응답에 실측 토큰 수를 포함하지 않으므로, GMS 과금 단위
     # 기준으로 텍스트 1건당 0.2 토큰을 고정 추정치로 사용합니다(usage_logs 누적용).

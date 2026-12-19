@@ -543,3 +543,18 @@ def test_tokenizer_bench_prints_table(capsys):
     for name in ("current", "bigram_all", "josa_strip", "kiwi"):
         assert f"| {name} |" in out
     assert "kiwi 워밍업" in out
+
+
+def test_chunk_settings_meta_records_embedding_provider_and_model(monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_MODEL", "BAAI/bge-m3")
+    get_settings.cache_clear()
+    try:
+        meta = rag_eval._chunk_settings_meta()
+    finally:
+        get_settings.cache_clear()
+    assert meta["embedding_provider"] == "local"
+    assert meta["embedding_model"] == "BAAI/bge-m3"
+    assert meta["bm25_tokenizer"] == "current"
