@@ -147,3 +147,89 @@
 | 기준 답변 파일 | `442d1eda54551270ef6532b987316006bf94e666d0f5c88942f89e99bd2b9aaf` |
 
 `tests/test_rag_docset_org.py`가 이 값과 구성 건수를 고정한다. 데이터를 고치면 테스트가 실패하므로, 고칠 때는 값과 이 문서를 함께 갱신한다.
+
+## 답변 품질 평가
+
+검색이 아니라 답변이 맞는지를 잰다. `scripts/eval/rag_answer_eval.py --live`가 조직 문서 셋을 임시 sqlite DB와 임시 벡터 저장소에 시딩하고, 케이스마다 실제 답변 경로(`app/core/chat_pipeline.py`의 `run`)를 끝까지 한 번 실행한다. 요청은 단일 턴(대화 이력 없음), 전체 권한(`accessible_task_ids=None`, `can_view_restricted=True`)이다. 리랭크, 질의 변환, 청킹, 임베딩 제공자는 실행 시점의 설정을 그대로 따르며 메타 파일에 남는다. 역할(`--role`)의 기본값은 `developer`다. 여섯 직무 프롬프트는 모두 관점이 있어 어느 것도 중립은 아니다. `developer`는 구체적인 값과 스펙을 먼저 제시하라는 지시라 배경 설명을 덧붙이는 `newcomer`나 비즈니스 영향을 강조하는 `planner`보다 답변이 짧고 값 중심이다.
+
+실행 전제와 격리는 다음과 같다.
+
+- `RUN_LIVE_LLM=1`과 `GMS_API_KEY`가 필요하다. 임베딩과 메인·그라운딩 LLM(설정에 따라 리랭크·질의 변환 호출 포함)을 실제로 호출하므로 비용이 든다.
+- 시맨틱 캐시(`SEMANTIC_CACHE_ENABLED`)가 켜져 있으면 시작하지 않는다. 캐시된 답변이 케이스별 측정에 섞이기 때문이다.
+- 답변 경로에는 임시 sqlite 세션만 넘기고, 실행 중 `SessionLocal`은 호출하면 예외를 던지는 함수로 바뀐다. `METRICS_DIR`은 임시 디렉터리로 돌려 평가 트래픽이 애플리케이션 메트릭 파일에 섞이지 않는다. 종료 시 환경 변수와 설정 캐시를 되돌린다.
+- 한 케이스의 파이프라인 예외는 `error` 필드로 기록하고 계속 진행한다. 집계에서는 빼고 건수만 센다.
+
+### 수집 범위
+
+기본은 개발용(tune) 씨앗 질문이다. 답변 생성은 비싸므로 확인용(holdout)과 증강 질문은 요청할 때만 수집한다.
+`--origin seed|all`(기본 seed), `--split tune|holdout|all`(기본 tune), `--categories a,b`, `--limit N`(id 순 정렬 뒤 앞에서 N건)으로 고른다.
+증강 질문은 씨앗의 기준 답변(`seed_id`)을 쓴다. 리포트는 `--live`와 `--from-cache` 모두 기본으로 tune만 집계하고, `--from-cache --include-holdout`으로 holdout을 더한다. `--split holdout|all`로 수집한 실행의 리포트는 수집한 split 전체를 보여 준다.
+
+### 레코드
+
+`.jsonl` 한 줄이 케이스 하나다.
+
+| 필드 | 내용 |
+| --- | --- |
+| `id`, `category`, `split`, `origin`, `seed_id`, `question` | 케이스 정보 |
+| `expected_doc_keys`, `expected_substrings` | 정답 문서와 정답 문구(검색 평가와 같은 값) |
+| `answer` | `token` 이벤트를 이어 붙인 답변 |
+| `is_groundable`, `confidence` | `done` 이벤트의 그라운딩 판정 |
+| `citations` | `doc_key`, `chunk_id`, `chunk_index`, `similarity`, `substring_hit` (문서 id는 시딩 때의 id 표로 `doc_key`에 대응) |
+| `answer_facts` | 기준 답변의 필수 사실(없으면 `null`) |
+| `cited_context_chars` | 인용 청크 제목과 본문의 글자 수. 본문 자체는 저장하지 않는다 |
+| `unsupported_numbers` | 컨텍스트와 질문에 없는 답변 속 숫자 토큰 |
+| `latency_ms`, `ttft_ms` | 하네스가 잰 전체 소요와 첫 토큰까지의 시간 |
+| `token_usage` | `done` 이벤트의 단계별 토큰 |
+| `scores` | 아래 지표 8개 |
+
+`.meta.json`에는 git sha, 데이터셋 sha256(문서+질문), 기준 답변 파일 sha256, 임베딩·청킹·리랭크·질의 변환 설정, `main_model`, `grounding_model`, `role`, 선택 조건, 건수가 남는다.
+
+### 지표
+
+`scores`의 키는 `fact_recall`, `all_facts`, `abstained`, `hard_abstain`, `soft_abstain`, `context_hit`, `citation_doc_hit`, `has_unsupported_number`이다.
+
+| 지표 | 정의 |
+| --- | --- |
+| `fact_recall`, `all_facts` | `answer_facts` 중 답변에 들어 있는 비율, 전부 들어 있는지(1/0). 기준 답변이 없으면 `null` |
+| `hard_abstain` | `is_groundable`이 `false`. 파이프라인이 답변 생성 없이 끝냄 |
+| `soft_abstain` | 답변은 냈지만 거절 문구이고 기준 사실이 하나도 들어 있지 않음 |
+| `abstained` | `hard_abstain` 또는 `soft_abstain` |
+| `context_hit` | 인용된 청크 중 정답 문구를 담은 것이 있는지(검색 평가와 같은 공백 정규화 부분 문자열 비교). 정답 문구가 없으면 `null` |
+| `citation_doc_hit` | 인용된 문서 중 정답 문서가 있는지. 정답 문서가 없으면(`out_of_corpus`) `null` |
+| `has_unsupported_number` | 답변의 숫자 중 인용 청크와 질문에 없는 것이 있는지. 거절한 케이스는 `null` |
+
+사실 비교는 양쪽을 정규화해 부분 문자열로 본다. 정규화는 NFKC, 소문자화, 숫자 사이 천 단위 쉼표 제거(`1,800,000`은 `1800000`), 모든 공백 제거, `*`와 백틱 제거다. `99.99%`처럼 값을 가르는 구두점과 단위는 그대로 둔다.
+
+거절 문구는 정규화한 답변에서 다음 패턴을 찾는다(`rag_answer_metrics.REFUSAL_PATTERNS`): 찾을 수 없, 찾지 못, 확인할 수 없, 확인되지 않, 확인이 어렵, 정보가/는 없, 포함되어 있지 않, 언급되어 있지 않, 기재되어 있지 않, 답변드리기/답변하기 어렵, 알 수 없, 그리고 `제공된 문서|컨텍스트|자료|내용` 뒤 40자 안에 없/않이 나오는 문장. 거절 문구가 있어도 기준 사실이 하나라도 들어 있으면 거절로 보지 않는다.
+
+숫자 토큰은 `\d+(?:\.\d+)?`이다. 먼저 NFKC로 정규화하고 천 단위 쉼표를 지우므로 `1,800,000`은 `1800000` 하나, `99.99%`는 `99.99`, 날짜 `2026-12-18`은 세 토큰이다. 답변 쪽에서는 줄 첫머리의 목록 번호(`1.`, `2)`)와 한 글자 토큰을 뺀다. 컨텍스트(인용 청크의 제목과 본문)와 질문의 모든 토큰이 같은 문자열일 때만 근거가 있는 숫자로 본다.
+
+집계는 정답이 있는 케이스에서 사실 recall 평균, `all_facts` 비율, 잘못된 거절 비율, `context_hit`·`citation_doc_hit` 비율, 거절하지 않은 답변 중 `has_unsupported_number` 비율을 보여 준다. `all_facts`는 `context_hit`이 참일 때와 거짓일 때로 나눈 조건부 비율도 낸다. 컨텍스트에 정답이 있었는데 사실이 빠졌다면 생성 단계의 문제이고, 컨텍스트에 정답이 없었다면 검색이 놓친 것이므로 둘을 가르는 표다. `out_of_corpus`는 거절 비율(올바른 동작)과 hard/soft 구분, 거절하지 않은 답변 중 미지원 숫자 비율을 낸다. 그 밖에 전체 소요와 첫 토큰까지의 중앙값·p95, 단계별 토큰 합계가 있다.
+
+### 이 지표로 알 수 없는 것
+
+- 사실 비교는 문자열 포함이라 맞는 말바꿈(`250밀리초`를 `0.25초`로 씀)이나 단위 변형을 놓친다. `fact_recall`이 낮은 것이 곧 오답은 아니며, 거꾸로 사실 문자열이 들어 있어도 문맥이 틀릴 수 있다.
+- 미지원 숫자 검사는 충실성의 근사 지표이지 판정이 아니다. 질문과 청크에 없는 숫자를 지어낸 경우는 잡지만 계산해서 낸 값, 단위를 바꾼 값(`1.8백만`)은 지어낸 것으로 센다. 숫자가 없는 거짓 진술은 보지 못한다.
+- 거절 감지는 패턴 기반이다. 패턴에 없는 표현의 거절은 거절로 세지 못하고, 거절 문구가 들어간 정상 답변을 거절로 잘못 셀 수 있다(기준 사실이 하나라도 있으면 막아 준다).
+- `context_hit`은 정답 문구가 인용 청크에 글자 그대로 있는지만 본다. 인용 청크는 모델에게 준 컨텍스트와 같은 최종 청크 목록이다.
+- 수집 한 번은 모델 출력의 무작위성이 섞인 표본 하나다. 두 조건의 차이는 씨앗 단위 신뢰구간으로 비교한다.
+
+### 명령 예
+
+```bash
+# 개발용 씨앗 질문 전체 (기본)
+RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_answer_eval.py --live
+
+# 소량 확인
+RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_answer_eval.py --live --limit 5 --categories single_doc,out_of_corpus
+
+# 저장된 결과 다시 집계 (API 호출 없음)
+PYTHONPATH=. python3 scripts/eval/rag_answer_eval.py --from-cache data/eval/rag-answer-<시각>.jsonl [--include-holdout]
+
+# 두 실행 비교 (씨앗 단위 클러스터 부트스트랩)
+PYTHONPATH=. python3 scripts/eval/rag_stats.py data/eval/rag-answer-A.jsonl data/eval/rag-answer-B.jsonl \
+    --metrics all_facts,fact_recall,abstained,has_unsupported_number --labels 기준,변경
+```
+
+`rag_stats.py`에서 답변 지표는 `recorded` 변형으로만 계산하며 검색 지표와 함께 지정할 수 없다. 지표 값이 `null`인 케이스는 그 지표에서 두 파일 모두 제외한다.
