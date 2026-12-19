@@ -1,15 +1,18 @@
 """
-LLM 리랭커 (listwise).
+리랭커 (LLM listwise / 로컬 CrossEncoder).
 
-retriever가 가져온 후보 K건을 번호 목록으로 경량 LLM에 주고, 질문에 가장 유용한 순서의
-번호 목록(JSON)을 받아 상위 top_k건으로 줄입니다. 기본 off(rerank_enabled=False).
+retriever가 가져온 후보 K건을 재정렬해 상위 top_k건으로 줄입니다. 기본 off(rerank_enabled=False).
+settings.rerank_provider로 제공자를 고릅니다.
+- llm(기본): 후보를 번호 목록으로 경량 LLM에 주고, 질문에 가장 유용한 순서의 번호 목록(JSON)을 받습니다.
+- local: sentence-transformers CrossEncoder(local_reranker)로 (질문, 제목+본문) 쌍마다 점수를 매겨
+  점수 내림차순(동점은 원래 순서 유지)으로 정렬합니다. API 호출이 없고 usage·llm_calls 기록도 없습니다.
 
 원칙:
 - 순서만 바꿉니다. RetrievedChunk 객체와 similarity_score는 그대로이므로 citations와
   그라운딩 임계치의 의미가 변하지 않습니다.
 - fail-open: 타임아웃·HTTP 오류·응답 파싱 실패는 모두 원래 순서의 상위 top_k로 대체하고,
   사유를 RerankResult.stage("fallback:<reason>")에 남깁니다.
-- 토큰 사용량은 RerankResult.usage로만 돌려주며 Spring 응답(token_usage)에는 포함하지 않습니다.
+- 토큰 사용량(llm 제공자만)은 RerankResult.usage로만 돌려주며 Spring 응답(token_usage)에는 포함하지 않습니다.
   호출 1건은 llm_calls(purpose="rerank")에도 기록됩니다.
 - 후보는 retriever의 접근 제어 필터를 이미 통과한 결과이므로 여기서 추가 필터는 하지 않습니다.
 """
@@ -24,6 +27,7 @@ import httpx
 
 from app.config import get_settings
 from app.core.llm.provider import LLMUsage, call_with_model
+from app.core.rag import local_reranker
 from app.core.rag.retriever import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -40,7 +44,7 @@ _RERANK_SCHEMA = {
 @dataclass
 class RerankResult:
     chunks: list[RetrievedChunk]  # 길이 <= top_k
-    applied: bool  # True면 LLM 순서, False면 원래 순서
+    applied: bool  # True면 리랭크 순서, False면 원래 순서
     stage: str  # "applied" | "disabled" | "skipped_few" | "fallback:<reason>" (예: fallback:timeout, fallback:http_429)
     latency_ms: float
     usage: LLMUsage | None
@@ -98,8 +102,46 @@ def parse_ranking(text: str, n_candidates: int, top_k: int) -> list[int] | None:
     return order[:top_k]
 
 
+async def _rerank_local(query, chunks, top_k, start, fallback) -> RerankResult:
+    """로컬 CrossEncoder로 모든 후보를 채점해 점수 내림차순(동점은 원래 순서)으로 상위 top_k건을 고릅니다.
+
+    passage는 제목이 있으면 "제목\n본문", 없으면 본문이며 길이 제한은 모델의 max_length(토크나이저)가 맡습니다.
+    """
+    settings = get_settings()
+    passages = [f"{c.title}\n{c.content}" if c.title else c.content for c in chunks]
+    try:
+        scores = await asyncio.to_thread(
+            local_reranker.score_pairs,
+            query,
+            passages,
+            settings.local_rerank_model,
+            device=settings.local_rerank_device,
+            batch_size=settings.local_rerank_batch_size,
+            max_length=settings.local_rerank_max_length,
+        )
+        if len(scores) != len(chunks):
+            raise ValueError("점수 개수가 후보 수와 다릅니다")
+    except Exception as exc:  # CancelledError는 BaseException이라 그대로 전파된다
+        logger.warning("rerank: 로컬 리랭크 실패(%s), 원래 순서 사용", type(exc).__name__)
+        return fallback(type(exc).__name__)
+
+    # sorted는 안정 정렬이라 동점은 원래 순서를 유지한다.
+    order = sorted(range(len(chunks)), key=lambda i: -scores[i])[:top_k]
+    return RerankResult(
+        [chunks[i] for i in order],
+        True,
+        "applied",
+        (time.perf_counter() - start) * 1000,
+        None,
+    )
+
+
 async def rerank(query: str, chunks: list[RetrievedChunk], *, top_k: int) -> RerankResult:
-    """후보 chunks를 질문 관련도 순으로 재정렬해 상위 top_k건을 반환합니다."""
+    """후보 chunks를 질문 관련도 순으로 재정렬해 상위 top_k건을 반환합니다.
+
+    rerank_provider가 local이면 로컬 CrossEncoder로, 아니면 LLM으로 재정렬합니다.
+    rerank_timeout_seconds는 LLM 경로에만 적용됩니다(로컬 모델은 네트워크 대기가 없고 첫 호출에 모델 로딩이 포함됨).
+    """
     settings = get_settings()
     original = chunks[:top_k]
     if not settings.rerank_enabled:
@@ -113,6 +155,9 @@ async def rerank(query: str, chunks: list[RetrievedChunk], *, top_k: int) -> Rer
         return RerankResult(
             original, False, f"fallback:{reason}", (time.perf_counter() - start) * 1000, usage
         )
+
+    if settings.rerank_provider == "local":
+        return await _rerank_local(query, chunks, top_k, start, _fallback)
 
     system, user = build_rerank_prompt(query, chunks, top_k)
     try:

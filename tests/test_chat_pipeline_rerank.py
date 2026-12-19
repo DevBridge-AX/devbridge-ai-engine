@@ -75,6 +75,7 @@ def _run(monkeypatch, *, enabled: bool, ranking: list[int] | None = None) -> dic
     )
     rerank_settings = SimpleNamespace(
         rerank_enabled=enabled,
+        rerank_provider="llm",
         rerank_model="gemini-test",
         rerank_candidates=_CANDIDATES,
         rerank_timeout_seconds=2.0,

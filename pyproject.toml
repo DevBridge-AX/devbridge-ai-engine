@@ -26,6 +26,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
 ]
 kiwi = ["kiwipiepy>=0.18"]
+# 로컬 임베딩(EMBEDDING_PROVIDER=local)과 로컬 리랭커(RERANK_PROVIDER=local)가 함께 쓰는 그룹
 local-embed = ["sentence-transformers>=3.0"]
 
 [build-system]

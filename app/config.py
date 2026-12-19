@@ -131,14 +131,22 @@ class Settings(BaseSettings):
     # 0이면 제한 없음. 양수면 판정 프롬프트의 청크 content를 이 길이로 자름
     grounding_judge_max_chunk_chars: int = Field(0, ge=0)
 
-    # LLM 리랭커 (기본 off). 켜면 후보 rerank_candidates건을 경량 LLM으로 재정렬해 상위 5건만 사용
+    # 리랭커 (기본 off). 켜면 후보 rerank_candidates건을 재정렬해 상위 5건만 사용
     rerank_enabled: bool = False
+    # 리랭크 제공자. llm이면 경량 LLM(rerank_model)을 API로 호출하고, local이면 sentence-transformers
+    # CrossEncoder를 이 프로세스 안에서 돌려 API를 호출하지 않는다(선택 의존성 local-embed 그룹 필요).
+    rerank_provider: Literal["llm", "local"] = "llm"
     rerank_model: str = "gemini-2.5-flash-lite"
     # 리랭크 입력 후보 수 (retrieve top_k, 1 이상)
     rerank_candidates: int = Field(10, ge=1)
     rerank_timeout_seconds: float = Field(2.0, gt=0)
     # 리랭크 프롬프트에 넣는 청크 content 최대 길이
     rerank_max_chunk_chars: int = Field(600, ge=100)
+    # local 제공자 전용. 모델 이름, 실행 장치(None이면 자동 선택), 배치 크기, 토크나이저 최대 길이
+    local_rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    local_rerank_device: str | None = None
+    local_rerank_batch_size: int = Field(16, ge=1)
+    local_rerank_max_length: int = Field(512, ge=16)
 
     # 청크 문맥 보강 임베딩 (기본 off). 켜면 문서 인덱싱 시 청크마다 LLM이 문맥 1~2문장을 생성해
     # 임베딩 입력 앞에만 붙인다(document_chunks.content 원문은 불변). 청크 수만큼 LLM 호출이 추가된다.
