@@ -5,6 +5,9 @@ RAG 품질 검증 문서 셋(X2) 로더/시딩 모듈.
 - 구조·Git 문서 셋(A2): scripts/eval/datasets/rag_docset_struct/ (manifest.json + commits.json), 케이스는 rag_cases_struct.jsonl
   manifest 항목에 source_kind("document"/"git_commit"), ingest_doc_type, commit_hash를 선택적으로 둘 수 있습니다.
   문서 경로는 manifest가 있는 디렉터리 기준이고, git_commit 항목은 manifest 옆 commits.json(CommitData 목록)에서 찾습니다.
+- 조직 문서 셋: scripts/eval/datasets/rag_docset_org/ (manifest.json + 8개 팀 가상 문서 120건 + commits.json의 Git 커밋 24건),
+  케이스는 rag_cases_org.jsonl(전체 권한), 접근 제어 케이스는 rag_cases_org_acl.jsonl, 정답 문장은 rag_answers_org.jsonl
+  (load_answers / validate_answers 로 읽고 검증)
 - 질의 케이스: scripts/eval/datasets/rag_cases.jsonl
 - load_manifest / load_cases / load_commits / doc_allowed / access_filter_for / normalize_ws / source_texts / validate_substrings /
   preserve_report / dataset_sha256 는 순수 함수(API 호출 없음)이며 tests가 오프라인으로 검증합니다.
@@ -37,6 +40,11 @@ DEFAULT_CASES = _DATASET_DIR / "rag_cases.jsonl"
 DOCSET_STRUCT_DIR = _DATASET_DIR / "rag_docset_struct"
 STRUCT_MANIFEST = DOCSET_STRUCT_DIR / "manifest.json"
 STRUCT_CASES = _DATASET_DIR / "rag_cases_struct.jsonl"
+DOCSET_ORG_DIR = _DATASET_DIR / "rag_docset_org"
+ORG_MANIFEST = DOCSET_ORG_DIR / "manifest.json"
+ORG_CASES = _DATASET_DIR / "rag_cases_org.jsonl"
+ORG_ACL_CASES = _DATASET_DIR / "rag_cases_org_acl.jsonl"
+ORG_ANSWERS = _DATASET_DIR / "rag_answers_org.jsonl"
 COMMITS_FILENAME = "commits.json"
 
 VALID_CATEGORIES = (
@@ -307,6 +315,73 @@ def validate_substrings(cases: list[RagCase], source_texts: dict[str, str]) -> l
             ]
             if others:
                 violations.append(f"{label} 정답이 아닌 문서에도 있음: {others}")
+    return violations
+
+
+@dataclass(frozen=True)
+class GoldAnswer:
+    """씨앗 케이스 하나의 정답 사실 목록과 참조 답변입니다."""
+
+    id: str
+    answer_facts: list[str]
+    reference_answer: str
+
+
+def load_answers(path: Path = ORG_ANSWERS) -> dict[str, GoldAnswer]:
+    """rag_answers_org.jsonl을 읽어 id -> GoldAnswer로 반환합니다.
+
+    필드 누락, answer_facts/reference_answer가 비어 있음, id 중복은 `경로:줄번호`와 함께 ValueError.
+    """
+    answers: dict[str, GoldAnswer] = {}
+    line_of: dict[str, int] = {}
+    for lineno, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        try:
+            answer = GoldAnswer(
+                id=item["id"],
+                answer_facts=list(item["answer_facts"]),
+                reference_answer=item["reference_answer"],
+            )
+        except KeyError as exc:
+            raise ValueError(f"{path}:{lineno}: 필수 필드 {exc}가 없습니다.") from exc
+        if not answer.answer_facts:
+            raise ValueError(f"{path}:{lineno}: answer_facts가 비어 있습니다.")
+        if not answer.reference_answer:
+            raise ValueError(f"{path}:{lineno}: reference_answer가 비어 있습니다.")
+        if answer.id in line_of:
+            raise ValueError(f"{path}:{lineno}: 중복된 id {answer.id!r} (첫 등장 {line_of[answer.id]}행).")
+        line_of[answer.id] = lineno
+        answers[answer.id] = answer
+    return answers
+
+
+def validate_answers(cases: list[RagCase], answers: dict[str, GoldAnswer]) -> list[str]:
+    """정답 문장 규칙 위반을 문자열 목록으로 반환합니다(빈 목록이면 통과).
+
+    - origin이 seed이고 expected_doc_keys가 있는 케이스는 모두 정답이 있고, 정답 id는 모두 그런 케이스
+    - answer_facts의 각 항목은 케이스 expected_substrings를 공백으로 이은 문자열에 포함
+    - 숫자가 든 answer_facts 항목은 질문에 그대로 나오지 않음(질문이 답을 알려 주지 않게 함)
+    """
+    targets = {c.id: c for c in cases if c.origin == "seed" and c.expected_doc_keys}
+    violations: list[str] = []
+    for case_id in targets:
+        if case_id not in answers:
+            violations.append(f"{case_id}: 정답 문장이 없음")
+    for answer_id, answer in answers.items():
+        case = targets.get(answer_id)
+        if case is None:
+            violations.append(f"{answer_id}: 정답 문장의 id가 정답 문서가 있는 씨앗 케이스가 아님")
+            continue
+        joined = " ".join(case.expected_substrings)
+        for fact in answer.answer_facts:
+            label = f"{answer_id}: {fact[:40]!r}"
+            if fact not in joined:
+                violations.append(f"{label} expected_substrings에 없음")
+            if re.search(r"\d", fact) and fact in case.question:
+                violations.append(f"{label} 숫자가 든 사실이 질문에 그대로 있음")
     return violations
 
 
