@@ -617,6 +617,7 @@ PYTHONPATH=. python3 scripts/eval/rag_eval.py --bm25-only \
 - 접두는 문서의 청크 문맥과 같은 키(`context`)에 저장하므로 `CHUNK_CONTEXT_BM25=true`면 BM25 색인에도 들어간다.
 - `changed_files` 없이 `diff` 문자열만 온 커밋은 `v1` 분할을 그대로 쓰고 커밋 접두만 붙인다. 파일 블록 위치를 확인하지 못한 커밋은 `v1` 청크로 인덱싱한다.
 - 메시지 첫 줄은 200자까지만 접두에 넣는다. `author_email`은 접두에 넣지 않는다.
+- `GIT_CHUNK_CONTEXT_BODY=true`(기본 `false`)면 접두의 첫 줄과 `File:` 줄 사이에 커밋 메시지 본문을 넣는다. 본문은 첫 줄 이후의 줄을 각각 다듬어 빈 줄을 버리고 공백 하나로 이어 붙인 값이며 400자까지만 넣는다. 본문이 없으면 접두는 기본과 같고, 첫 청크(머리말·메시지)와 `content`는 바뀌지 않는다. 실행 조건은 레코드와 `.meta.json`의 `git_chunk_context_body`에 남는다.
 - 이미 인덱싱된 커밋은 건너뛰므로 `v1` 청크로 남는다. `chunk_metadata.chunker_version`이 없는 Git 청크가 재인덱싱 대상이다.
 
 **구조 지표** (구조·Git 셋 커밋 20건):

@@ -49,6 +49,8 @@ logger = logging.getLogger(__name__)
 MAX_ANALYSIS_CHARS = 8000
 # v2 청크 문맥에 넣는 커밋 메시지 제목(첫 줄) 최대 길이
 _CONTEXT_SUBJECT_MAX_CHARS = 200
+# v2 청크 문맥에 넣는 커밋 메시지 본문(제목 이후 줄) 최대 길이
+_CONTEXT_BODY_MAX_CHARS = 400
 
 
 @dataclass
@@ -627,8 +629,12 @@ def chunk_commit(
     commit_text: str | None = None,
     *,
     chunker_version: str | None = None,
+    context_body: bool | None = None,
 ) -> list[Chunk]:
-    """커밋을 청킹합니다. v1은 기존 슬라이딩 윈도우, v2는 파일/hunk 경계 + 청크별 커밋·파일 문맥입니다."""
+    """커밋을 청킹합니다. v1은 기존 슬라이딩 윈도우, v2는 파일/hunk 경계 + 청크별 커밋·파일 문맥입니다.
+
+    context_body가 True면 v2 문맥에 커밋 메시지 본문도 넣습니다(None이면 settings.git_chunk_context_body).
+    """
     if chunker_version is None:
         chunker_version = getattr(get_settings(), "chunker_version", "v1")
     if commit_text is None:
@@ -666,20 +672,31 @@ def chunk_commit(
             return chunk_document(commit_text, doc_type="git_diff")
         chunks = v2_chunks
 
+    if context_body is None:
+        context_body = getattr(get_settings(), "git_chunk_context_body", False)
     for chunk in chunks:
         if chunk.chunk_metadata.get("chunk_index") == 0:
             continue
-        chunk.chunk_metadata["context"] = _build_chunk_context(commit, chunk)
+        chunk.chunk_metadata["context"] = _build_chunk_context(commit, chunk, include_body=context_body)
         chunk.chunk_metadata["context_kind"] = "rule"
     return chunks
 
 
-def _build_chunk_context(commit: CommitData, chunk: Chunk) -> str:
-    """임베딩 입력 앞에 붙일 문맥. author_email 등 개인정보는 넣지 않는다."""
+def _build_chunk_context(commit: CommitData, chunk: Chunk, include_body: bool = False) -> str:
+    """임베딩 입력 앞에 붙일 문맥. author_email 등 개인정보는 넣지 않는다.
+
+    include_body면 제목 줄과 File 줄 사이에 커밋 메시지 본문을 넣는다(줄마다 다듬고 빈 줄은 버려 공백으로 잇고 길이 제한).
+    """
     short = commit.short_hash or commit.commit_hash[:7]
     message = (commit.message or "").strip()
     subject = message.splitlines()[0][:_CONTEXT_SUBJECT_MAX_CHARS] if message else ""
     context = f"commit {short}: {subject}" if subject else f"commit {short}"
+
+    if include_body and message:
+        body_lines = (line.strip() for line in message.splitlines()[1:])
+        body = " ".join(line for line in body_lines if line)[:_CONTEXT_BODY_MAX_CHARS]
+        if body:
+            context += f"\n{body}"
 
     file_paths = chunk.chunk_metadata.get("file_paths") or []
     if file_paths:
