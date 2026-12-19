@@ -233,3 +233,24 @@ PYTHONPATH=. python3 scripts/eval/rag_stats.py data/eval/rag-answer-A.jsonl data
 ```
 
 `rag_stats.py`에서 답변 지표는 `recorded` 변형으로만 계산하며 검색 지표와 함께 지정할 수 없다. 지표 값이 `null`인 케이스는 그 지표에서 두 파일 모두 제외한다.
+
+### 오프라인 생성 (API 키 없이 측정)
+
+질의 변환과 답변 생성을 API 대신 미리 만든 모델 출력 파일에서 읽어 올 수 있다. 파이프라인 코드(`app/core/chat_pipeline.py`, `app/core/rag/query_transform.py`)는 그대로 실행되고 공급자 호출 함수만 파일 조회로 바뀐다(`scripts/eval/rag_offline_llm.py`). 임베딩은 `EMBEDDING_PROVIDER=local`이면 API가 필요 없고, 이때 `RUN_LIVE_LLM=1`만 있으면 실행된다. `RERANK_ENABLED=true`이면 `RERANK_PROVIDER=local`을 써야 하고, `QUERY_TRANSFORM_MODE`가 `off`가 아니면 `--query-transform-file`이 필요하다(키가 비어 있을 때 그렇지 않으면 실행을 거부한다).
+
+파일 형식(JSONL, 한 줄에 객체 하나, 빈 줄은 무시):
+
+- 질의 변환 파일: `{"mode": "multi_query" | "hyde", "question": "질문 원문", "raw": "모델 출력 원문", "model": "라벨", "id": "선택"}`. 같은 mode에서 질문이 중복되면 오류다. 파일에 없는 질문은 질의 변환의 fail-open 경로(`fallback:LookupError`)로 처리된다.
+- 답변 파일: `{"key": "프롬프트 키", "answer": "답변", "model": "라벨"}`. 키는 `{"system": 시스템 프롬프트, "messages": 메시지 목록}`을 정렬된 JSON으로 직렬화한 sha256이다.
+
+흐름:
+
+1. 프롬프트 내보내기: `RUN_LIVE_LLM=1 EMBEDDING_PROVIDER=local PYTHONPATH=. python3 scripts/eval/rag_answer_eval.py --live --export-prompts prompts.jsonl [--query-transform-file transform.jsonl]`. 케이스마다 `{"id", "key", "system_prompt", "messages", "max_tokens"}` 한 줄이 쓰이고, 메인 모델까지 가지 못한 케이스(유사도 임계치 미달 등)는 줄이 없다. 이 모드는 `--out` 레코드와 리포트를 만들지 않고 `prompts.jsonl.meta.json`만 남긴다.
+2. 스크립트 밖에서 답변 생성: 각 줄의 `system_prompt`와 `messages`로 모델 출력을 만들어 `key`와 함께 답변 파일에 저장한다.
+3. 재생 채점: `... rag_answer_eval.py --live --answers-file answers.jsonl [--query-transform-file transform.jsonl]`. 평소와 같은 레코드에 `answer_source: "file"`, `answer_model`이 붙는다. 키가 없는 케이스는 오류 레코드가 되고 표준 오류에 개수가 출력된다. 메타 파일에 `answer_source`, `answers_file_sha256`, `answer_models`, `grounding_judge`와 질의 변환 파일 필드가 남는다.
+
+한계:
+
+- 그라운딩 판정 모델 호출은 꺼져 있다. 유사도 임계치 검사는 그대로 수행하고, 임계치를 넘은 케이스는 기존 fail-open 경로(유사도를 confidence로 사용)를 따른다. 판정 모델이 걸러 내던 케이스가 통과하므로 운영 경로와 `is_groundable`이 다를 수 있다.
+- 모델 출력은 다시 만들면 달라진다. 재현되는 것은 저장한 파일이며, 같은 입력으로 내보낸 프롬프트 키는 항상 같다. 프롬프트가 한 글자라도 바뀌면(문서 셋, 청킹, 검색 설정 변경) 답변 파일의 키가 맞지 않으므로 다시 내보내야 한다.
+- 토큰 사용량은 0으로 기록된다.

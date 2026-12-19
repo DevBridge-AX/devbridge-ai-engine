@@ -9,6 +9,15 @@ RAG 답변 품질 평가 CLI.
 - --from-cache PATH [--include-holdout]: 저장된 레코드의 답변·기준 사실로 사실/거절 점수를 다시 계산하고, 청크 원문이 필요한
   점수(context_hit, citation_doc_hit, 미지원 숫자)는 저장된 값을 읽어 리포트를 출력합니다. app/DB/네트워크에 접근하지 않습니다.
 
+오프라인 생성 (--live, API 호출 없음, scripts/eval/rag_offline_llm.py)
+- --export-prompts PATH: 케이스마다 파이프라인을 끝까지 돌리되 메인 LLM 호출 자리에서 프롬프트만 기록해 PATH(JSONL)에 씁니다
+  (id, key, system_prompt, messages, max_tokens). 메인 LLM까지 가지 못한 케이스는 줄이 없습니다. 이 모드에서는 --out 레코드와
+  리포트를 만들지 않습니다(자리표시 답변은 채점 대상이 아님). 메타 파일은 PATH 옆에 <이름>.meta.json으로 씁니다.
+- --answers-file PATH: 메인 LLM 호출을 모델 출력 파일({"key","answer","model"})의 프롬프트 키 조회로 대체해 평소처럼 채점합니다.
+  키가 없는 케이스는 오류 레코드가 됩니다.
+- --query-transform-file PATH: 질의 변환 모델 호출을 모델 출력 파일 조회로 대체합니다(QUERY_TRANSFORM_MODE가 off가 아니어야 함).
+- 두 모드 모두 그라운딩 판정 LLM은 꺼서 유사도 fallback 경로를 씁니다(임계치 검사는 그대로 수행).
+
 격리 (--live)
 1. 실 DB: 파이프라인에는 임시 sqlite 세션만 넘기며, 실행 중에는 SessionLocal(app.db.session과 인덱싱 파이프라인 3곳)을
    예외를 던지는 함수로 바꿔 어떤 경로든 실 DB를 열면 실패하게 합니다.
@@ -20,6 +29,7 @@ RAG 답변 품질 평가 CLI.
     RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_answer_eval.py --live [--limit N] [--origin seed|all]
         [--split tune|holdout|all] [--categories a,b] [--role developer] [--embed-retries N]
         [--manifest PATH] [--cases PATH] [--answers PATH] [--out PATH]
+        [--query-transform-file PATH] [--export-prompts PATH | --answers-file PATH]
     PYTHONPATH=. python3 scripts/eval/rag_answer_eval.py --from-cache data/eval/rag-answer-....jsonl [--include-holdout]
 
 지표 정의와 한계는 docs/rag-eval-org-dataset.md 의 "답변 품질 평가"를 참고하세요.
@@ -82,10 +92,11 @@ _SPLIT_CHOICES = ("tune", "holdout", "all")
 _ORIGIN_CHOICES = ("seed", "all")
 
 
-def _live_enabled() -> bool:
+def _live_enabled(offline: bool = False) -> bool:
     """RUN_LIVE_LLM=1 이고 settings.gms_api_key가 비어 있지 않을 때만 True.
 
     메인 LLM·그라운딩 LLM이 항상 호출되므로 임베딩 제공자와 무관하게 키를 요구합니다.
+    offline=True(--export-prompts/--answers-file)는 LLM API를 호출하지 않으므로 임베딩 제공자가 local이면 키 없이도 허용합니다.
     """
     import os
 
@@ -93,7 +104,23 @@ def _live_enabled() -> bool:
         return False
     from app.config import get_settings
 
-    return bool(get_settings().gms_api_key)
+    settings = get_settings()
+    if offline and settings.embedding_provider == "local":
+        return True
+    return bool(settings.gms_api_key)
+
+
+def _offline_api_blockers(has_transform_file: bool) -> list[str]:
+    """오프라인 모드인데도 API를 호출하게 되는 설정. 키가 비어 있을 때만 의미가 있어 호출부가 조건을 건다."""
+    from app.config import get_settings
+
+    settings = get_settings()
+    blockers = []
+    if settings.rerank_enabled and settings.rerank_provider == "llm":
+        blockers.append("RERANK_ENABLED=true 와 RERANK_PROVIDER=llm 은 리랭크 모델 API를 호출합니다(RERANK_PROVIDER=local 사용).")
+    if settings.query_transform_mode != "off" and not has_transform_file:
+        blockers.append("QUERY_TRANSFORM_MODE가 off가 아니면 질의 변환 모델 API를 호출합니다(--query-transform-file 사용).")
+    return blockers
 
 
 def select_cases(
@@ -266,9 +293,20 @@ async def _collect_records(
     role,
     seeding_stats: dict | None = None,
     embed_retries: int = 0,
+    transform_file: Path | None = None,
+    answers_file: Path | None = None,
+    export_prompts: bool = False,
+    offline_info: dict | None = None,
 ) -> list[dict]:
-    """tmp 워크스페이스를 시드하고 케이스마다 chat_pipeline.run을 호출합니다. 게이트는 main의 책임입니다."""
+    """tmp 워크스페이스를 시드하고 케이스마다 chat_pipeline.run을 호출합니다. 게이트는 main의 책임입니다.
+
+    transform_file/answers_file/export_prompts는 모델 호출을 파일 조회·프롬프트 기록으로 대체합니다
+    (scripts/eval/rag_offline_llm.py). offline_info(dict)를 주면 exports(프롬프트 줄 목록), answer_stats,
+    transform_stats를 채웁니다. 내보내기 모드의 레코드는 자리표시 답변이므로 호출부가 저장·채점하지 않습니다.
+    """
     import os
+
+    from scripts.eval import rag_offline_llm as offline
 
     from app.config import get_settings
     from app.db.vector_store import get_vector_store
@@ -298,14 +336,33 @@ async def _collect_records(
             if seeding_stats is not None:
                 seeding_stats.update(_seeding_stats(db, workspace_id, metrics_dir))
             records = []
-            with _forbid_session_local():
+            export = answer_stats = transform_stats = None
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(_forbid_session_local())
+                if transform_file:
+                    transform_stats = stack.enter_context(offline.patch_query_transform_from_file(transform_file))
+                if export_prompts:
+                    export = stack.enter_context(offline.export_prompts_patch())
+                elif answers_file:
+                    answer_stats = stack.enter_context(offline.replay_answers_patch(answers_file))
+                exports: list[dict] = []
                 for case in cases:
                     gold = gold_for(case, answers)
+                    before = len(export.records) if export is not None else 0
                     try:
-                        records.append(await _answer_one(case, role, workspace_id, db, id_to_key, gold))
+                        record = await _answer_one(case, role, workspace_id, db, id_to_key, gold)
                     except Exception as exc:  # 한 케이스의 실패가 긴 실행 전체를 버리지 않게 기록하고 계속합니다.
                         print(f"{case.id}: {type(exc).__name__}: {exc}", file=sys.stderr)
-                        records.append(_error_record(case, gold, exc))
+                        record = _error_record(case, gold, exc)
+                    if answers_file:
+                        main_usage = (record.get("token_usage") or {}).get("main") or {}
+                        record["answer_source"] = "file"
+                        record["answer_model"] = main_usage.get("model")
+                    if export is not None and not record.get("error") and len(export.records) > before:
+                        exports.append({"id": case.id, **export.records[before]})
+                    records.append(record)
+            if offline_info is not None:
+                offline_info.update(exports=exports, answer_stats=answer_stats, transform_stats=transform_stats)
             if seeding_stats is not None and embed_retries > 0:
                 seeding_stats["embed_retry_count"] = retry_counter.get("count", 0)
             return records
@@ -350,6 +407,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"답변 페르소나 역할 (기본 {DEFAULT_ROLE}).",
     )
     p.add_argument("--embed-retries", type=int, default=0, help="임베딩 429 재시도 최대 횟수 (기본 0, 평가 전용).")
+    p.add_argument(
+        "--query-transform-file",
+        type=Path,
+        default=None,
+        help="질의 변환 모델 호출 대신 모델 출력 파일(JSONL)에서 읽습니다. QUERY_TRANSFORM_MODE가 off가 아니어야 합니다.",
+    )
+    p.add_argument(
+        "--export-prompts",
+        type=Path,
+        default=None,
+        help="--live 시 메인 LLM을 호출하지 않고 케이스별 프롬프트만 이 경로(JSONL)에 씁니다(--out 레코드·리포트 없음).",
+    )
+    p.add_argument(
+        "--answers-file",
+        type=Path,
+        default=None,
+        help="--live 시 메인 LLM 대신 모델 출력 파일(JSONL: key, answer, model)의 답변으로 채점합니다.",
+    )
     return p
 
 
@@ -357,61 +432,9 @@ def _report(records: list[dict], include_holdout: bool) -> str:
     return render_markdown(compute_answer_metrics(records, include_holdout=include_holdout))
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    if args.live == bool(args.from_cache):
-        parser.error("--live 또는 --from-cache 중 하나만 지정하세요.")
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit은 1 이상이어야 합니다.")
-    if args.embed_retries < 0:
-        parser.error("--embed-retries는 0 이상이어야 합니다.")
-
-    if args.from_cache:
-        records = rescore_records(load_cache(args.from_cache))
-        if not records:
-            print(f"읽을 수 있는 레코드가 없습니다: {args.from_cache}", file=sys.stderr)
-            return 1
-        print(_report(records, args.include_holdout))
-        return 0
-
-    if args.include_holdout:
-        parser.error("--include-holdout은 --from-cache와 함께만 사용할 수 있습니다(수집 범위는 --split).")
-    if not _live_enabled():
-        print(
-            "RUN_LIVE_LLM=1 과 비어있지 않은 GMS_API_KEY가 필요합니다 (docs/rag-eval-org-dataset.md 참고). "
-            "임베딩과 메인·그라운딩 LLM을 실제 호출합니다.",
-            file=sys.stderr,
-        )
-        return 1
+def _run_meta(args, cases, categories, records, seeding_stats, offline_info, answer_source) -> dict:
+    """결과 옆에 저장하는 실행 조건 메타. answer_source가 None이면 일반 --live 실행입니다."""
     from app.config import get_settings
-
-    if get_settings().semantic_cache_enabled:
-        print(
-            "SEMANTIC_CACHE_ENABLED가 켜져 있어 실행하지 않습니다. 캐시된 답변이 케이스별 측정을 오염시키므로 끄고 다시 실행하세요.",
-            file=sys.stderr,
-        )
-        return 1
-
-    from app.core.llm.persona_prompts import PersonaRole
-
-    categories = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
-    all_cases = load_cases(args.cases)
-    answers = load_answers(args.answers)
-    cases = select_cases(all_cases, args.origin, args.split, categories, args.limit)
-    if not cases:
-        print("선택된 케이스가 없습니다(--origin/--split/--categories 확인).", file=sys.stderr)
-        return 1
-
-    seeding_stats: dict = {}
-    records = asyncio.run(
-        _collect_records(
-            cases, answers, args.manifest, PersonaRole(args.role), seeding_stats, embed_retries=args.embed_retries
-        )
-    )
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_path = args.out or _DEFAULT_CACHE_DIR / f"rag-answer-{stamp}.jsonl"
-    save_cache(out_path, records)
 
     settings = get_settings()
     meta = {
@@ -450,6 +473,152 @@ def main(argv: list[str] | None = None) -> int:
             "embedding_provider_tokens": seeding_stats.get("embedding_provider_tokens"),
         },
     }
+    if args.query_transform_file:
+        from scripts.eval.rag_eval import _query_transform_file_meta
+
+        meta.update(_query_transform_file_meta(args.query_transform_file, offline_info["transform_stats"]))
+    if answer_source:
+        stats = offline_info.get("answer_stats")
+        meta["answer_source"] = answer_source
+        meta["grounding_judge"] = "disabled(fail-open)"
+        if answer_source == "file":
+            meta["answers_file_sha256"] = stats.sha256
+            meta["answer_models"] = stats.sorted_models
+        else:
+            meta["answer_models"] = []
+    return meta
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.live == bool(args.from_cache):
+        parser.error("--live 또는 --from-cache 중 하나만 지정하세요.")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit은 1 이상이어야 합니다.")
+    if args.embed_retries < 0:
+        parser.error("--embed-retries는 0 이상이어야 합니다.")
+    if args.export_prompts and args.answers_file:
+        parser.error("--export-prompts와 --answers-file은 동시에 지정할 수 없습니다.")
+    for flag, value in (
+        ("--query-transform-file", args.query_transform_file),
+        ("--export-prompts", args.export_prompts),
+        ("--answers-file", args.answers_file),
+    ):
+        if value and not args.live:
+            parser.error(f"{flag}는 --live와 함께만 사용할 수 있습니다.")
+
+    if args.from_cache:
+        records = rescore_records(load_cache(args.from_cache))
+        if not records:
+            print(f"읽을 수 있는 레코드가 없습니다: {args.from_cache}", file=sys.stderr)
+            return 1
+        print(_report(records, args.include_holdout))
+        return 0
+
+    if args.include_holdout:
+        parser.error("--include-holdout은 --from-cache와 함께만 사용할 수 있습니다(수집 범위는 --split).")
+    offline_mode = bool(args.export_prompts or args.answers_file)
+    if not _live_enabled(offline=offline_mode):
+        if offline_mode:
+            print(
+                "RUN_LIVE_LLM=1 과 (EMBEDDING_PROVIDER=local 또는 비어있지 않은 GMS_API_KEY)가 필요합니다 "
+                "(docs/rag-eval-org-dataset.md 참고).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "RUN_LIVE_LLM=1 과 비어있지 않은 GMS_API_KEY가 필요합니다 (docs/rag-eval-org-dataset.md 참고). "
+                "임베딩과 메인·그라운딩 LLM을 실제 호출합니다.",
+                file=sys.stderr,
+            )
+        return 1
+    from app.config import get_settings
+
+    if args.query_transform_file and get_settings().query_transform_mode == "off":
+        print(
+            "--query-transform-file은 QUERY_TRANSFORM_MODE=multi_query 또는 hyde 설정이 필요합니다(settings.query_transform_mode가 off임).",
+            file=sys.stderr,
+        )
+        return 1
+    if offline_mode and not get_settings().gms_api_key:
+        blockers = _offline_api_blockers(bool(args.query_transform_file))
+        if blockers:
+            print("GMS_API_KEY가 비어 있는데 다음 설정이 API를 호출합니다:\n- " + "\n- ".join(blockers), file=sys.stderr)
+            return 1
+
+    if get_settings().semantic_cache_enabled:
+        print(
+            "SEMANTIC_CACHE_ENABLED가 켜져 있어 실행하지 않습니다. 캐시된 답변이 케이스별 측정을 오염시키므로 끄고 다시 실행하세요.",
+            file=sys.stderr,
+        )
+        return 1
+
+    from app.core.llm.persona_prompts import PersonaRole
+
+    categories = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
+    all_cases = load_cases(args.cases)
+    answers = load_answers(args.answers)
+    cases = select_cases(all_cases, args.origin, args.split, categories, args.limit)
+    if not cases:
+        print("선택된 케이스가 없습니다(--origin/--split/--categories 확인).", file=sys.stderr)
+        return 1
+
+    seeding_stats: dict = {}
+    offline_info: dict = {}
+    records = asyncio.run(
+        _collect_records(
+            cases,
+            answers,
+            args.manifest,
+            PersonaRole(args.role),
+            seeding_stats,
+            embed_retries=args.embed_retries,
+            transform_file=args.query_transform_file,
+            answers_file=args.answers_file,
+            export_prompts=bool(args.export_prompts),
+            offline_info=offline_info,
+        )
+    )
+    if offline_info.get("transform_stats") is not None:
+        t_stats = offline_info["transform_stats"]
+        print(f"질의 변환 파일 조회: 적중 {t_stats.hits}건, 없음 {t_stats.misses}건", file=sys.stderr)
+    if args.export_prompts:
+        exports = offline_info["exports"]
+        args.export_prompts.parent.mkdir(parents=True, exist_ok=True)
+        args.export_prompts.write_text(
+            "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in exports), encoding="utf-8"
+        )
+        errors = sum(1 for r in records if r.get("error"))
+        print(
+            f"프롬프트 내보내기: {len(exports)}건 -> {args.export_prompts} "
+            f"(프롬프트 없음 {len(records) - len(exports)}건, 그중 오류 {errors}건)",
+            file=sys.stderr,
+        )
+        _meta_path(args.export_prompts).write_text(
+            json.dumps(
+                _run_meta(args, cases, categories, records, seeding_stats, offline_info, "export"),
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return 0
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = args.out or _DEFAULT_CACHE_DIR / f"rag-answer-{stamp}.jsonl"
+    save_cache(out_path, records)
+
+    meta = _run_meta(
+        args, cases, categories, records, seeding_stats, offline_info, "file" if args.answers_file else None
+    )
+    if args.answers_file:
+        stats = offline_info["answer_stats"]
+        missing = sum(1 for r in records if str(r.get("error", "")).startswith("LookupError: no offline answer"))
+        print(
+            f"답변 파일 조회: 적중 {stats.hits}건, 키 없음 {stats.misses}건 (오류 레코드 {missing}건)",
+            file=sys.stderr,
+        )
     _meta_path(out_path).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"수집 완료: {len(records)}건 -> {out_path}\n")
     print(_report(records, include_holdout=args.split != "tune"))
