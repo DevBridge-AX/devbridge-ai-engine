@@ -439,7 +439,8 @@ def test_collect_records_rerank_structure(monkeypatch):
     applied = 0
     for record in records:
         assert _REQUIRED_KEYS <= record.keys()
-        assert {"reranked", "rerank_stage", "rerank_latency_ms"} <= record.keys()
+        assert {"reranked", "rerank_stage", "rerank_latency_ms", "rerank_scores"} <= record.keys()
+        assert record["rerank_scores"] is None  # LLM 제공자는 점수가 없다
         retrieved, reranked = record["retrieved"], record["reranked"]
         assert len(retrieved) <= 10
         assert [r["rank"] for r in retrieved] == list(range(1, len(retrieved) + 1))
@@ -730,3 +731,48 @@ def test_pool_sim_matches_retrieve_on_acl_refetch(monkeypatch, tmp_path):
             changed += pairs(first) != pairs(sim.fuse(vector, bm25, pool=pool * 2, top_k=_TOP_K))
     assert refetched > 0 and changed > 0
     assert sim.consistency(records) == []
+
+
+def test_main_live_rerank_local_meta_without_api_key(monkeypatch, tmp_path):
+    """RERANK_PROVIDER=local이면 리랭크에 API가 필요 없고, 메타에 제공자·실사용 모델·후보 수가 남는다."""
+    from app.core.rag import local_reranker
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+    monkeypatch.setenv("RERANK_PROVIDER", "local")
+    monkeypatch.setenv("LOCAL_RERANK_MODEL", "fake/reranker")
+    monkeypatch.setenv("GMS_API_KEY", "")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("RUN_LIVE_LLM", "1")
+    get_settings.cache_clear()
+    monkeypatch.setattr(
+        local_reranker, "score_pairs", lambda q, passages, model, **kw: [float(i) for i in range(len(passages))]
+    )
+    out = tmp_path / "rag.jsonl"
+
+    # _live_enabled를 패치하지 않아 실제 게이트(키 없음 + 로컬 임베딩)를 통과해야 한다.
+    assert rag_eval.main(["--live", "--limit", "3", "--rerank", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["rerank"] is True
+    assert meta["rerank_provider"] == "local"
+    assert meta["rerank_model"] == "fake/reranker"
+    assert meta["rerank_candidates"] == get_settings().rerank_candidates
+    records = rag_eval.load_cache(out)
+    assert any(r["rerank_stage"] == "applied" for r in records)
+    for r in records:
+        if r["rerank_stage"] == "applied":
+            assert isinstance(r["rerank_scores"], list) and len(r["rerank_scores"]) == len(r["reranked"])
+            assert r["rerank_scores"] == sorted(r["rerank_scores"], reverse=True)
+        else:
+            assert r["rerank_scores"] is None
+
+
+def test_main_live_without_rerank_meta_has_no_rerank_keys(monkeypatch, tmp_path):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag.jsonl"
+
+    assert rag_eval.main(["--live", "--limit", "3", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["rerank"] is False
+    assert not ({"rerank_provider", "rerank_model", "rerank_candidates"} & meta.keys())
