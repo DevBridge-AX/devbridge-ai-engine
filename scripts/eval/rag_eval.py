@@ -33,7 +33,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 - --structure-report [--verbose]: API 없이 청크 구조 지표(블록 절단율, 원문 일치율, Git 문맥 보유율, 청크 통계)를 출력합니다.
   --manifest, --force-doc-type을 따르며 --live/--from-cache와 함께 쓸 수 없습니다.
 - --bm25-only: 임베딩 없이 코퍼스를 청킹·BM25 색인해 BM25 단독 결과를 data/eval/rag-bm25-{ts}.jsonl(또는 --out)과
-  메타 파일로 저장하고 리포트를 출력합니다(API 호출 없음). 접근 제어가 없는 셋(구조·Git 셋)에만 쓰며 split이 holdout인
+  메타 파일로 저장하고 리포트를 출력합니다(API 호출 없음). 접근 제한이 없는 케이스(전체 권한)에만 쓰며 split이 holdout인
   케이스는 기본으로 계산·저장하지 않습니다(--include-holdout으로 포함).
 - --fuse-with <캐시>: --bm25-only와 함께 쓰며, --dump-ranks 캐시의 벡터 순위(vector_ranked)에 지금 코드의 BM25 목록을
   병합한 하이브리드 결과(mode=bm25_fused)를 만듭니다. 캐시와 청커 버전이 다르면 오류로 끝납니다.
@@ -775,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--bm25-only",
         action="store_true",
-        help="임베딩 없이 BM25 단독 평가(접근 제어가 없는 셋 전용, 홀드아웃은 기본 제외).",
+        help="임베딩 없이 BM25 단독 평가(접근 제한이 없는 케이스 전용, 홀드아웃은 기본 제외).",
     )
     parser.add_argument(
         "--fuse-with",

@@ -5,7 +5,7 @@ BM25 단독 평가와 저장된 벡터 순위와의 오프라인 병합 (DB·네
   임베딩·LLM 호출이 없으므로 몇 번을 반복해도 비용이 들지 않습니다.
 - collect_fused_records는 --dump-ranks로 저장한 캐시의 벡터 순위 목록(vector_ranked)에 지금 코드로 계산한 BM25 목록을
   rag_pool_sim.fuse로 병합해 하이브리드 결과를 만듭니다. 임베딩 없이 BM25 쪽 변경만 하이브리드로 평가하는 수단입니다.
-- 접근 제어가 없는 셋(구조·Git 셋)에만 씁니다. 청크는 (doc_key, chunk_index) 쌍으로 식별합니다.
+- 접근 제한이 없는 케이스(전체 권한)에만 씁니다. 청크는 (doc_key, chunk_index) 쌍으로 식별합니다.
 - 홀드아웃 케이스는 기본으로 계산하지도 저장하지도 않습니다(select_cases).
 
 운영 경로(app/core/rag/bm25_index.py의 BM25IndexManager)와 같은 순위를 내는지는 tests/test_rag_bm25_eval.py가 확인합니다.
@@ -31,7 +31,7 @@ from scripts.eval.rag_eval_metrics import substring_hits_for_chunk
 from scripts.eval.rag_pool_sim import _OVERFETCH_FACTOR, fuse
 
 ACL_ERROR = (
-    "이 모드는 접근 제어가 없는 셋에만 씁니다. --manifest/--cases로 구조·Git 셋을 지정하세요 "
+    "이 모드는 접근 제한이 없는 케이스에만 씁니다. --manifest/--cases로 전체 권한 케이스를 지정하세요 "
     "({reason})."
 )
 
@@ -72,10 +72,11 @@ def search(index: Bm25Index, query: str, top_k: int) -> list[tuple[CorpusChunk, 
 
 
 def acl_violation(entries: list[DocEntry], cases: list[RagCase]) -> str | None:
-    """접근 제어가 필요한 셋이면 이유를, 아니면 None을 반환합니다."""
-    for entry in entries:
-        if entry.task_id is not None or entry.sensitivity_level == "restricted":
-            return f"문서 {entry.doc_key}에 task_id 또는 restricted가 있음"
+    """접근 제한이 있는 케이스가 있으면 이유를, 아니면 None을 반환합니다.
+
+    케이스가 모두 전체 권한이면 문서의 task_id·restricted 메타와 상관없이 모든 문서가 허용되므로
+    BM25 단독 평가에는 접근 필터가 필요 없습니다. 그래서 문서 메타(entries)는 보지 않고 케이스만 판단합니다.
+    """
     for case in cases:
         if case.access.accessible_task_ids is not None or not case.access.can_view_restricted:
             return f"케이스 {case.id}에 접근 제한이 있음"
