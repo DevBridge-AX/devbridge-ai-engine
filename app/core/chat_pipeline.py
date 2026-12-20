@@ -5,7 +5,7 @@ run()은 ChatRequest를 받아 ChatEvent(token/done)를 순서대로 yield합니
 LangGraph 전환 없이 단순 파이프라인 함수로 구현합니다.
 
 흐름:
-  truncate_history → query_rewriter → [semantic_cache 조회] → retriever → [reranker] → grounding
+  truncate_history → query_rewriter → [semantic_cache 조회] → [query_transform] → retriever → [reranker] → grounding
     → [cache hit] 저장된 답변을 token* → done 으로 재생 (그라운딩·메인 LLM 생략)
     → [실패] done(is_groundable=False)
     → [통과] persona_prompt + call_main_stream → token* → [첫 턴이면 cache 저장] → done
@@ -20,6 +20,13 @@ hit 시에는 접근 제어를 재검증하고, 저장은 첫 턴 + 정상 그�
 리랭커(rerank_enabled, 기본 off): 켜지면 retriever가 rerank_candidates건을 가져오고 경량 LLM이 순서만
 재정렬해 상위 5건을 넘깁니다(similarity_score 불변, 실패 시 원래 순서). 리랭크 토큰은 token_usage에
 넣지 않고 llm_calls(purpose="rerank")와 chat_metrics의 rerank_* 필드로만 기록합니다.
+
+질의 변환(query_transform_mode, 기본 off): 켜지면 시맨틱 캐시 조회가 miss한 뒤에만 경량 LLM을 1회 호출합니다
+(캐시 hit 시 호출 없음). multi_query는 생성 질의를 더해 retrieve_multi(RRF 병합)로, hyde는 가상 문서 단락의
+임베딩을 retrieve의 query_embedding으로 넘겨 벡터 검색에만 쓰고 BM25는 원래 질문을 씁니다. 캐시 저장에는
+계속 원래 질문의 임베딩을 씁니다. 실패 시 원래 질의로 검색하며, 리랭커는 원래 질문과 검색된 후보를 그대로 받습니다.
+토큰은 token_usage에 넣지 않고 llm_calls(purpose="query_transform")와 chat_metrics의
+query_transform_stage/query_transform_ms로만 기록합니다.
 
 관측성: 요청 1건당 구간별 소요 시간(rewrite_ms/retrieve_ms/grounding_ms/llm_ms/
 ttft_ms/total_ms)과 품질 신호(chunk_count/top_similarity/is_groundable/confidence 등)를
@@ -44,7 +51,7 @@ from app.core.llm import query_rewriter
 from app.core.llm.persona_prompts import get_system_prompt
 from app.core.llm.provider import LLMUsage
 from app.core.metrics import StageTimer, record_metric
-from app.core.rag import grounding, reranker, retriever
+from app.core.rag import grounding, query_transform, reranker, retriever
 from app.core.rag.grounding import GroundingResult
 from app.core.rag.retriever import AccessFilter, RetrievedChunk
 from app.core.utils.token_counter import truncate_history
@@ -212,18 +219,45 @@ async def run(request: ChatRequest, db: Session) -> AsyncGenerator[ChatEvent, No
                 return
 
     retrieve_kwargs = {"query_embedding": query_embedding} if cache_enabled else {}
+    transform_mode = getattr(settings, "query_transform_mode", "off")
+    transform_result: query_transform.QueryTransformResult | None = None
+    if transform_mode != "off":
+        with timer.measure("query_transform_ms"):
+            transform_result = await query_transform.transform(rewritten_query)
+    multi_queries: list[str] | None = None
+    if transform_result is not None and transform_result.stage == "applied":
+        if transform_mode == "multi_query" and len(transform_result.queries) > 1:
+            multi_queries = transform_result.queries
+        elif transform_mode == "hyde" and transform_result.hyde_text:
+            # 캐시 저장용 query_embedding(원래 질문)은 건드리지 않고 별도 변수를 retrieve에 넘긴다.
+            with timer.measure("embed_ms"):
+                hyde_embedding = (
+                    await embed_texts([transform_result.hyde_text], **query_embed_kwargs())
+                ).embeddings[0]
+            retrieve_kwargs = {"query_embedding": hyde_embedding}
     rerank_on = bool(getattr(settings, "rerank_enabled", False))
     top_k_retrieve = settings.rerank_candidates if rerank_on else _FINAL_TOP_K
     with timer.measure("retrieve_ms"):
-        chunks = await retriever.retrieve(
-            rewritten_query,
-            request.workspace_id,
-            db,
-            top_k=top_k_retrieve,
-            access=access,
-            timer=timer,
-            **retrieve_kwargs,
-        )
+        if multi_queries is not None:
+            chunks = await retriever.retrieve_multi(
+                multi_queries,
+                request.workspace_id,
+                db,
+                top_k=top_k_retrieve,
+                access=access,
+                timer=timer,
+                **retrieve_kwargs,
+            )
+        else:
+            chunks = await retriever.retrieve(
+                rewritten_query,
+                request.workspace_id,
+                db,
+                top_k=top_k_retrieve,
+                access=access,
+                timer=timer,
+                **retrieve_kwargs,
+            )
 
     rerank_candidates = len(chunks)
     with timer.measure("rerank_ms"):
@@ -252,6 +286,7 @@ async def run(request: ChatRequest, db: Session) -> AsyncGenerator[ChatEvent, No
 
     cache_fields = {
         **rerank_fields,
+        "query_transform_stage": transform_result.stage if transform_result is not None else None,
         "cache_enabled": cache_enabled,
         "cache_hit": False,
         "cache_similarity": None,
@@ -404,6 +439,7 @@ def _record_chat_metric(
     rerank_prompt_tokens: int | None = None,
     rerank_completion_tokens: int | None = None,
     rerank_candidates: int | None = None,
+    query_transform_stage: str | None = None,
 ) -> None:
     """chat 응답 1건의 지표를 기록합니다.
 
@@ -425,6 +461,8 @@ def _record_chat_metric(
         "vector_ms": timer.stages.get("vector_ms"),
         "acl_filter_ms": timer.stages.get("acl_filter_ms"),
         "rerank_ms": timer.stages.get("rerank_ms"),
+        "query_transform_stage": query_transform_stage,
+        "query_transform_ms": timer.stages.get("query_transform_ms"),
         "grounding_ms": timer.stages.get("grounding_ms"),
         "llm_ms": timer.stages.get("llm_ms"),
         "ttft_ms": ttft_ms,

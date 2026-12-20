@@ -776,3 +776,143 @@ def test_main_live_without_rerank_meta_has_no_rerank_keys(monkeypatch, tmp_path)
     meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
     assert meta["rerank"] is False
     assert not ({"rerank_provider", "rerank_model", "rerank_candidates"} & meta.keys())
+
+
+# ---------------------------------------------------------------------------
+# --query-transform (질의 변환 검색 결과 수집)
+# ---------------------------------------------------------------------------
+
+
+def _fake_transform_factory(mode: str):
+    from app.core.llm.provider import LLMUsage
+    from app.core.rag.query_transform import QueryTransformResult
+
+    async def fake_transform(query):
+        if mode == "hyde":
+            return QueryTransformResult([query], f"{query}에 대한 설명 단락", "applied", 1.0, LLMUsage("m", 1, 1))
+        return QueryTransformResult([query, f"{query} 안내", f"{query} 방법"], None, "applied", 1.0, LLMUsage("m", 1, 1))
+
+    return fake_transform
+
+
+def _patch_transform(monkeypatch, mode: str) -> None:
+    from app.core.rag import query_transform
+
+    monkeypatch.setenv("QUERY_TRANSFORM_MODE", mode)
+    monkeypatch.setattr(query_transform, "transform", _fake_transform_factory(mode))
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("mode", ["multi_query", "hyde"])
+def test_collect_records_query_transform_structure(monkeypatch, mode):
+    import asyncio
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    _patch_transform(monkeypatch, mode)
+    records = asyncio.run(rag_eval._collect_records(5, _TOP_K, query_transform=True))
+
+    assert len(records) == 5
+    for record in records:
+        assert _REQUIRED_KEYS <= record.keys()
+        assert {"transformed", "query_transform_stage", "query_transform_latency_ms", "query_variants"} <= record.keys()
+        assert record["query_transform_stage"] == "applied"
+        transformed = record["transformed"]
+        assert [r["rank"] for r in transformed] == list(range(1, len(transformed) + 1))
+        assert len(transformed) <= _TOP_K
+        if transformed:
+            assert set(transformed[0]) == set(record["retrieved"][0])
+        if mode == "multi_query":
+            assert len(record["query_variants"]) == 2
+        else:
+            assert len(record["query_variants"]) == 1
+        assert "reranked" not in record
+
+
+def test_collect_records_without_query_transform_unchanged(monkeypatch):
+    import asyncio
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    records = asyncio.run(rag_eval._collect_records(3, _TOP_K))
+    for record in records:
+        assert not ({"transformed", "query_transform_stage", "query_transform_latency_ms", "query_variants"} & record.keys())
+
+
+def test_main_live_query_transform_meta_and_report(monkeypatch, tmp_path, capsys):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    _patch_transform(monkeypatch, "multi_query")
+    monkeypatch.setenv("QUERY_TRANSFORM_VARIANTS", "2")
+    get_settings.cache_clear()
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag.jsonl"
+
+    assert rag_eval.main(["--live", "--limit", "3", "--query-transform", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["query_transform_mode"] == "multi_query"
+    assert meta["query_transform_model"] == get_settings().query_transform_model
+    assert meta["query_transform_variants"] == 2
+    records = rag_eval.load_cache(out)
+    assert all("transformed" in r for r in records)
+    printed = capsys.readouterr().out
+    assert "변환 (transformed)" in printed and "차이 (변환 - 기준선)" in printed
+
+    # --from-cache로도 같은 표가 나온다.
+    assert rag_eval.main(["--from-cache", str(out)]) == 0
+    assert "변환 (transformed)" in capsys.readouterr().out
+
+
+def test_main_live_query_transform_requires_mode(monkeypatch, tmp_path, capsys):
+    _patch_embed(monkeypatch, _exploding_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    monkeypatch.delenv("QUERY_TRANSFORM_MODE", raising=False)
+    get_settings.cache_clear()
+    out = tmp_path / "rag.jsonl"
+
+    assert rag_eval.main(["--live", "--limit", "2", "--query-transform", "--out", str(out)]) == 1
+    assert "QUERY_TRANSFORM_MODE" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_query_transform_requires_live(capsys):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--query-transform"])
+    assert "--live" in capsys.readouterr().err
+
+
+def test_main_live_without_query_transform_meta_has_no_keys(monkeypatch, tmp_path):
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+    out = tmp_path / "rag.jsonl"
+
+    assert rag_eval.main(["--live", "--limit", "2", "--out", str(out)]) == 0
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert not ({"query_transform_mode", "query_transform_model", "query_transform_variants"} & meta.keys())
+
+
+def test_query_transform_with_rerank_reranks_transformed_candidates(monkeypatch):
+    import asyncio
+
+    from app.core.llm.provider import LLMUsage
+    from app.core.rag import reranker
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    _patch_transform(monkeypatch, "multi_query")
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+    get_settings.cache_clear()
+
+    async def fake_call(model, messages, system, **kwargs):
+        return json.dumps({"ranking": list(range(10, 0, -1))}), LLMUsage(model, 1, 1)
+
+    monkeypatch.setattr(reranker, "call_with_model", fake_call)
+    records = asyncio.run(rag_eval._collect_records(6, _TOP_K, rerank=True, query_transform=True))
+
+    applied = 0
+    for record in records:
+        assert {"transformed", "reranked", "rerank_stage", "query_transform_stage"} <= record.keys()
+        transformed, reranked = record["transformed"], record["reranked"]
+        assert len(transformed) <= 10
+        if record["rerank_stage"] == "applied":
+            applied += 1
+            assert reranked[0]["doc_key"] == transformed[-1]["doc_key"]
+        else:
+            assert reranked == transformed[:_TOP_K]
+    assert applied > 0

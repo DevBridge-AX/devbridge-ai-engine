@@ -11,6 +11,13 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
   RERANK_PROVIDER=local이면 reranked 항목 순서대로 리랭커 점수 rerank_scores도 저장합니다(그 외에는 null). RERANK_PROVIDER=llm(기본)이면
   케이스당 LLM 호출이 1회 추가되고, RERANK_PROVIDER=local이면 로컬 CrossEncoder로 채점해 API 호출이 없습니다.
   메타 파일에 rerank_provider, rerank_model(실제 사용 모델), rerank_candidates가 남습니다.
+- --query-transform: --live와 함께 쓰며 settings.query_transform_mode가 multi_query 또는 hyde여야 합니다
+  (QUERY_TRANSFORM_MODE). 기존 기준선 검색(원래 질문, retrieved)은 그대로 두고, 케이스마다
+  query_transform.transform(질문)을 호출해 변환 질의로 다시 검색한 결과를 transformed에 같은 형식으로 저장하며
+  query_transform_stage, query_transform_latency_ms, query_variants(multi_query는 생성 질의, hyde는 [가상 문서 단락],
+  fallback은 [])를 함께 남깁니다. 케이스당 LLM 호출이 1회 추가됩니다. --rerank와 함께 쓰면 리랭커는 transformed 후보를
+  받으며 reranked는 "변환 + 리랭크" 결과입니다. 메타 파일에 query_transform_mode, query_transform_model,
+  query_transform_variants가 남습니다.
 - --no-access-filter: --live와 함께 쓰며 모든 케이스를 전체 권한으로 검색합니다(접근 제어가 없을 때의 기준선 측정용).
   채점은 케이스의 forbidden_doc_keys 그대로라 ACL leak 열이 "필터가 없으면 노출되는 케이스 수"가 됩니다.
   레코드에 access_filter=false가 추가되고 메타 파일의 access_filter도 false가 됩니다.
@@ -20,6 +27,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 - --from-cache <path>: 저장된 jsonl로 지표를 집계해 markdown 표를 출력합니다(API 호출 없음).
   레코드는 정답 문서의 그룹(manifest note 접두사)을 doc_group으로 가지며, 있으면 "문서 그룹별" 표를 함께 출력합니다.
   레코드에 reranked가 있으면 기준선(retrieved)·리랭크(reranked) 표와 카테고리별 차이 표를 함께 출력합니다.
+  transformed가 있으면 기준선·변환(transformed) 표와 차이 표를 같은 방식으로 출력합니다.
   <jsonl 이름>.meta.json이 있으면 표 앞에 실행 조건(doc_type_mode, 청크 수, 임베딩 토큰) 한 줄을 출력합니다.
 - --force-doc-type VALUE: manifest의 ingest_doc_type을 무시하고 모든 문서를 이 doc_type으로 인덱싱/청킹합니다.
 - --preserve-report: API 없이(게이트 불필요) 코퍼스를 chunk_document로 청킹해 정답 문구 보존율을
@@ -51,7 +59,7 @@ RAG 검색 품질 + 접근 제어 평가 CLI (X2).
 사용법:
     RUN_LIVE_LLM=1 PYTHONPATH=. python3 scripts/eval/rag_eval.py --live [--limit N] [--top-k 5]
         [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
-        [--rerank] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]] [--no-access-filter]
+        [--rerank] [--query-transform] [--rerank-interval SEC] [--rerank-retries N] [--dump-ranks [N]] [--no-access-filter]
         [--embed-retries N]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --preserve-report [--manifest PATH] [--cases PATH] [--force-doc-type VALUE]
     PYTHONPATH=. python3 scripts/eval/rag_eval.py --from-cache data/eval/rag-....jsonl [--pool-sim [--include-holdout]]
@@ -90,6 +98,7 @@ from scripts.eval.chunk_structure_metrics import render_structure_markdown
 from scripts.eval.rag_eval_metrics import (
     compute_metrics,
     has_reranked,
+    has_transformed,
     render_diff_markdown,
     render_markdown,
     substring_hits_for_chunk,
@@ -229,6 +238,7 @@ async def _collect_records(
     rerank: bool = False,
     rerank_interval: float = 0.0,
     rerank_retries: int = 0,
+    query_transform: bool = False,
     force_doc_type: str | None = None,
     seeding_stats: dict | None = None,
     dump_ranks: int = 0,
@@ -241,6 +251,9 @@ async def _collect_records(
     rerank_interval은 케이스 간 대기 초(리랭크 모델의 분당 요청 제한 회피용). rerank_retries는
     리랭크가 fallback:http_429로 끝났을 때 15초·30초·60초... 백오프 후 다시 시도하는 최대 횟수이며,
     재시도해도 실패하면 마지막 결과를 기록합니다(앱 경로는 재시도 없이 fail-open).
+    query_transform=True면 케이스마다 query_transform.transform으로 변환 질의를 만들어 같은 retrieve_k·접근 필터로
+    다시 검색하고 transformed, query_transform_stage, query_transform_latency_ms, query_variants를 추가합니다
+    (rerank도 켜져 있으면 리랭커는 transformed 후보를 받음). 꺼져 있으면 레코드 형태는 그대로입니다.
     force_doc_type은 seed_docset_async로 전달됩니다. seeding_stats(dict)를 주면 시딩 직후 소스별 청크 수와
     임베딩 토큰 합계(chunks_by_source_type, embedding_provider_tokens)를 채워 줍니다(레코드에는 넣지 않음).
     dump_ranks>0이면 벡터·BM25 후보 순위 목록(접근 제어 필터 이전, 각 dump_ranks건)과 retrieve_k, acl_restricted,
@@ -254,7 +267,7 @@ async def _collect_records(
     import os
 
     from app.config import effective_chunk_context_mode, get_settings
-    from app.core.rag import reranker, retriever
+    from app.core.rag import query_transform as query_transform_mod, reranker, retriever
     from app.db.vector_store import get_vector_store
 
     cases = load_cases(cases_path)
@@ -329,6 +342,45 @@ async def _collect_records(
                         case, emb, chunks, access, db, workspace_id, retrieve_k, dump_ranks, id_to_key
                     )
                 retrieved = to_items(case, chunks, chunk_index_of)
+                transform_fields: dict = {}
+                if query_transform:
+                    tr = await query_transform_mod.transform(case.question)
+                    if tr.hyde_text is not None:
+                        hyde_emb = await retriever._get_query_embedding(tr.hyde_text)
+                        tchunks = await retriever.retrieve(
+                            case.question, workspace_id, db, retrieve_k, access=access, query_embedding=hyde_emb
+                        )
+                        variants = [tr.hyde_text]
+                    else:
+                        tchunks = await retriever.retrieve_multi(
+                            tr.queries, workspace_id, db, retrieve_k, access=access
+                        )
+                        variants = tr.queries[1:]
+                    if chunk_index_of is not None:
+                        # 변환 검색에서만 나온 청크의 chunk_index를 보충한다.
+                        from sqlalchemy import select
+
+                        from app.db.models import DocumentChunk
+
+                        missing = {c.chunk_id for c in tchunks} - chunk_index_of.keys()
+                        if missing:
+                            for cid, meta_ in db.execute(
+                                select(DocumentChunk.id, DocumentChunk.chunk_metadata).where(
+                                    DocumentChunk.id.in_(missing)
+                                )
+                            ).all():
+                                index = (meta_ or {}).get("chunk_index")
+                                if index is None:
+                                    raise RuntimeError(f"chunk_metadata에 chunk_index가 없습니다: chunk_id={cid}")
+                                chunk_index_of[cid] = int(index)
+                    transform_fields = {
+                        "transformed": to_items(case, tchunks, chunk_index_of),
+                        "query_transform_stage": tr.stage,
+                        "query_transform_latency_ms": tr.latency_ms,
+                        "query_variants": variants,
+                    }
+                    # 이후 리랭크는 변환 검색의 후보를 받는다.
+                    chunks = tchunks
                 rerank_fields: dict = {}
                 if rerank:
                     if rerank_interval > 0 and records:
@@ -373,6 +425,7 @@ async def _collect_records(
                         "chunk_context_bm25": bool(get_settings().chunk_context_bm25),
                         # 필터를 끈 실행만 표시해 기본 실행의 레코드 형태를 유지한다.
                         **({"access_filter": False} if no_access_filter else {}),
+                        **transform_fields,
                         **rerank_fields,
                         **dump_fields,
                     }
@@ -533,27 +586,33 @@ def render_preserve_markdown(report: dict) -> str:
 
 
 def _render_report(records: list[dict], k: int) -> str:
-    """reranked가 있으면 기준선·리랭크·차이 표를, 없으면 기존 단일 표를 반환합니다."""
-    if not has_reranked(records):
+    """reranked·transformed가 있으면 기준선과의 비교 표를, 없으면 기존 단일 표를 반환합니다."""
+    with_rerank = has_reranked(records)
+    with_transform = has_transformed(records)
+    if not (with_rerank or with_transform):
         return render_markdown(compute_metrics(records, k=k))
-    # 기준선은 retrieved 상위 k건만 사용해 리랭크 결과(top_k건)와 같은 조건으로 비교한다.
+    # 기준선은 retrieved 상위 k건만 사용해 비교 대상(top_k건)과 같은 조건으로 비교한다.
     truncated = [
         {**r, "retrieved": [i for i in r["retrieved"] if i["rank"] <= k]} for r in records
     ]
     baseline = compute_metrics(truncated, k=k)
-    reranked = compute_metrics(records, k=k, source="reranked")
-    return "\n".join(
-        [
-            "기준선 (retrieved)",
-            render_markdown(baseline),
+    lines = ["기준선 (retrieved)", render_markdown(baseline)]
+    variants = []
+    if with_transform:
+        variants.append(("변환 (transformed)", "변환", "transformed"))
+    if with_rerank:
+        variants.append(("리랭크 (reranked)", "리랭크", "reranked"))
+    for title, short, source in variants:
+        metrics = compute_metrics(records, k=k, source=source)
+        lines += [
             "",
-            "리랭크 (reranked)",
-            render_markdown(reranked),
+            title,
+            render_markdown(metrics),
             "",
-            "차이 (리랭크 - 기준선)",
-            render_diff_markdown(baseline, reranked),
+            f"차이 ({short} - 기준선)",
+            render_diff_markdown(baseline, metrics),
         ]
-    )
+    return "\n".join(lines)
 
 
 def _chunk_settings_meta() -> dict:
@@ -581,6 +640,18 @@ def _rerank_settings_meta() -> dict:
         "rerank_provider": settings.rerank_provider,
         "rerank_model": settings.local_rerank_model if local else settings.rerank_model,
         "rerank_candidates": settings.rerank_candidates,
+    }
+
+
+def _query_transform_settings_meta() -> dict:
+    """--query-transform 실행의 메타 필드(query_transform_mode, query_transform_model, query_transform_variants)."""
+    from app.config import get_settings
+
+    settings = get_settings()
+    return {
+        "query_transform_mode": settings.query_transform_mode,
+        "query_transform_model": settings.query_transform_model,
+        "query_transform_variants": settings.query_transform_variants,
     }
 
 
@@ -743,6 +814,11 @@ def main(argv: list[str] | None = None) -> int:
         help="--live 시 리랭크 결과(reranked)도 수집. RERANK_ENABLED=true 필요(RERANK_PROVIDER=llm이면 LLM 호출 발생, local이면 API 호출 없음).",
     )
     parser.add_argument(
+        "--query-transform",
+        action="store_true",
+        help="--live 시 질의 변환 검색 결과(transformed)도 수집. QUERY_TRANSFORM_MODE=multi_query|hyde 필요(케이스당 LLM 호출 1회 추가).",
+    )
+    parser.add_argument(
         "--rerank-interval",
         type=float,
         default=0.0,
@@ -827,8 +903,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.verbose:
         parser.error("--verbose는 --structure-report와 함께만 사용할 수 있습니다.")
     if args.bm25_only:
-        if args.live or args.from_cache or args.rerank or args.dump_ranks:
-            parser.error("--bm25-only는 --live/--from-cache/--rerank/--dump-ranks와 함께 쓸 수 없습니다.")
+        if args.live or args.from_cache or args.rerank or args.query_transform or args.dump_ranks:
+            parser.error("--bm25-only는 --live/--from-cache/--rerank/--query-transform/--dump-ranks와 함께 쓸 수 없습니다.")
     elif args.fuse_with:
         parser.error("--fuse-with는 --bm25-only와 함께만 사용할 수 있습니다.")
     if sum([args.structure_report, args.preserve_report, args.bm25_only]) > 1:
@@ -838,6 +914,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--live와 --from-cache는 동시에 지정할 수 없습니다.")
     if args.rerank and not args.live:
         parser.error("--rerank는 --live와 함께만 사용할 수 있습니다.")
+    if args.query_transform and not args.live:
+        parser.error("--query-transform은 --live와 함께만 사용할 수 있습니다.")
     if args.no_access_filter and not args.live:
         parser.error("--no-access-filter는 --live와 함께만 사용할 수 있습니다.")
     if args.embed_retries < 0:
@@ -923,6 +1001,16 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+        if args.query_transform:
+            from app.config import get_settings
+
+            if get_settings().query_transform_mode == "off":
+                print(
+                    "--query-transform은 QUERY_TRANSFORM_MODE=multi_query 또는 hyde 설정이 필요합니다"
+                    "(settings.query_transform_mode가 off임).",
+                    file=sys.stderr,
+                )
+                return 1
         if args.dump_ranks:
             from app.config import get_settings
 
@@ -949,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
                 rerank=args.rerank,
                 rerank_interval=args.rerank_interval,
                 rerank_retries=args.rerank_retries,
+                query_transform=args.query_transform,
                 force_doc_type=args.force_doc_type,
                 seeding_stats=seeding_stats,
                 dump_ranks=args.dump_ranks,
@@ -969,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
             "top_k": args.top_k,
             "rerank": bool(args.rerank),
             **(_rerank_settings_meta() if args.rerank else {}),
+            **(_query_transform_settings_meta() if args.query_transform else {}),
             "access_filter": not args.no_access_filter,
             "embed_retries": args.embed_retries,
             "embed_retry_count": seeding_stats.get("embed_retry_count", 0),

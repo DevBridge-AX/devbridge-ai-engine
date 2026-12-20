@@ -26,7 +26,7 @@ overfetch 배수를 2배(상한 12)로 늘려 1회만 재검색합니다. 쿼리
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -154,6 +154,57 @@ async def retrieve(
         return []
 
     return _build_retrieved_chunks(merged, db)
+
+
+async def retrieve_multi(
+    queries: list[str],
+    workspace_id: str,
+    db: Session,
+    top_k: int = 5,
+    access: AccessFilter | None = None,
+    timer: StageTimer | None = None,
+    query_embedding: list[float] | None = None,
+) -> list[RetrievedChunk]:
+    """여러 질의로 각각 retrieve한 결과를 RRF로 합쳐 상위 top_k건을 반환합니다.
+
+    질의가 1개면 retrieve(queries[0])의 결과를 그대로 반환합니다. 여러 개면 DB 세션이 동기식으로
+    공유되므로 질의별로 순차 호출하며, 모두 같은 top_k·access·timer를 씁니다. query_embedding은
+    첫 번째(원래) 질의에만 적용합니다. 접근 제어는 retrieve 안에서 질의마다 적용됩니다.
+    합산 점수는 chunk_id별 sum(1 / (_RRF_K + rank + 1)) (rank는 0부터)이며, 동점은 목록 내 최고
+    순위(작은 값), 그다음 처음 등장한 순서로 정합니다. similarity_score는 RRF 점수가 아니라
+    여러 목록 중 최댓값(원본 벡터 유사도)을 유지합니다(grounding·citations 호환).
+    """
+    if len(queries) == 1:
+        return await retrieve(
+            queries[0], workspace_id, db, top_k=top_k, access=access, timer=timer, query_embedding=query_embedding
+        )
+
+    rrf_scores: dict[int, float] = {}
+    best_rank: dict[int, int] = {}
+    first_seen: dict[int, int] = {}
+    kept: dict[int, RetrievedChunk] = {}
+    for qi, query in enumerate(queries):
+        results = await retrieve(
+            query,
+            workspace_id,
+            db,
+            top_k=top_k,
+            access=access,
+            timer=timer,
+            query_embedding=query_embedding if qi == 0 else None,
+        )
+        for rank, chunk in enumerate(results):
+            cid = chunk.chunk_id
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank + 1)
+            best_rank[cid] = min(best_rank.get(cid, rank), rank)
+            first_seen.setdefault(cid, len(first_seen))
+            if cid not in kept:
+                kept[cid] = chunk
+            elif chunk.similarity_score > kept[cid].similarity_score:
+                kept[cid] = replace(kept[cid], similarity_score=chunk.similarity_score)
+
+    order = sorted(rrf_scores, key=lambda cid: (-rrf_scores[cid], best_rank[cid], first_seen[cid]))
+    return [kept[cid] for cid in order[:top_k]]
 
 
 async def _vector_only_retrieve(

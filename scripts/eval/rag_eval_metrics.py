@@ -23,6 +23,9 @@ API/DB/파일 I/O 없이 레코드만 다룹니다. `scripts/eval/rag_eval.py --
 - --rerank 수집 레코드는 reranked(상위 top_k건, retrieved와 같은 dict 구조)·rerank_stage·
   rerank_latency_ms를 추가로 가지며, retrieved는 리랭크 전 후보 K건 전체(rank 1..K)입니다.
   compute_metrics(source="reranked")가 reranked로 집계하고, 키가 없는 레코드는 retrieved로 대체합니다.
+- --query-transform 수집 레코드는 transformed(retrieved와 같은 dict 구조, 변환 질의로 검색한 결과)·
+  query_transform_stage·query_transform_latency_ms·query_variants를 추가로 가집니다.
+  compute_metrics(source="transformed")가 transformed로 집계하고, 키가 없는 레코드는 retrieved로 대체합니다.
 - rank는 1부터 시작하며, 같은 doc_key의 여러 청크가 있으면 가장 높은 순위만 의미를 가집니다.
 - expected_doc_keys가 비어 있는 케이스(acl 거절, out_of_corpus)는 recall/MRR/hit@1 집계에서 제외됩니다.
 """
@@ -229,7 +232,7 @@ def compute_metrics(records: list[dict], k: int = 5, source: str = "retrieved") 
     청크 recall/MRR/hit@1은 substring_hits를 기록한 새 형식 레코드만 채점하고, split/origin 값이 있으면
     splits/origins/doc_groups 그룹을 추가합니다.
     청크 적중(chunk_hit_at_k)은 expected_substrings가 있는 레코드만, 마진은 결과 2건 이상인 레코드만 채점합니다.
-    source는 집계할 검색 결과 키("retrieved" 또는 "reranked")이며, 레코드에 그 키가 없으면 "retrieved"를 씁니다.
+    source는 집계할 검색 결과 키("retrieved", "reranked", "transformed")이며, 레코드에 그 키가 없으면 "retrieved"를 씁니다.
     """
     records = _with_source(records, source)
     by_category: dict[str, list[dict]] = {}
@@ -375,6 +378,11 @@ def _render_doc_group_table(metrics: dict) -> list[str]:
 def has_reranked(records: list[dict]) -> bool:
     """레코드 중 하나라도 reranked 결과를 가지면 True."""
     return any("reranked" in r for r in records)
+
+
+def has_transformed(records: list[dict]) -> bool:
+    """레코드 중 하나라도 transformed 결과를 가지면 True."""
+    return any("transformed" in r for r in records)
 
 
 def render_diff_markdown(baseline: dict, reranked: dict) -> str:
