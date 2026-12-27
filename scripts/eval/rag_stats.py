@@ -8,6 +8,9 @@ app, DB, 네트워크에 접근하지 않습니다. 입력은 rag_eval.py가 --o
 - 케이스별 점수(청크/문서 recall, MRR, hit@1)를 뽑아 평균과 95% 신뢰구간(mean_ci)을 구합니다.
 - 두 조건(A, B)을 같은 케이스에서 짝지어 차이(B-A)의 신뢰구간, 개선/악화/동일 건수,
   부호검정 p값(paired_diff)을 구합니다.
+- --metrics에 답변 품질 지표(rag_answer_metrics.SCORE_KEYS: fact_recall, all_facts, abstained 등)를 주면
+  rag_answer_eval.py가 저장한 레코드의 scores[이름]을 케이스별 점수로 씁니다(참/거짓은 1/0, None인 케이스는 그 지표에서 제외).
+  이 지표는 recorded 변형으로만 계산하며 검색 지표와 함께 지정할 수 없습니다.
 - 조건은 기록된 retrieved/reranked/transformed 외에 --dump-ranks 캐시의 vector_ranked / bm25_ranked로
   벡터 단독 / BM25 단독 / 하이브리드를 오프라인에서 다시 계산해 쓸 수 있습니다.
   같은 파일 하나에 서로 다른 변형을 지정해 비교할 수도 있습니다.
@@ -36,10 +39,12 @@ if __package__ in (None, ""):  # 파일 경로로 직접 실행할 때 레포 �
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.eval import rag_eval_metrics as m  # noqa: E402
+from scripts.eval.rag_answer_metrics import SCORE_KEYS  # noqa: E402
 from scripts.eval.rag_pool_sim import Variant, apply_variant, select_records  # noqa: E402
 
 METRICS = ("chunk_recall", "chunk_mrr", "chunk_hit1", "doc_recall", "doc_mrr", "doc_hit1")
-_PCT_METRICS = ("chunk_recall", "chunk_hit1", "doc_recall", "doc_hit1")
+ANSWER_METRICS = SCORE_KEYS
+_PCT_METRICS = ("chunk_recall", "chunk_hit1", "doc_recall", "doc_hit1", *ANSWER_METRICS)
 VARIANT_CHOICES = ("recorded", "reranked", "transformed", "vector", "bm25", "hybrid")
 _TIE_EPS = 1e-12
 
@@ -62,11 +67,25 @@ def _score_of(record: dict, metric: str, k: int) -> float | None:
     return None if value is None else float(value)
 
 
+def _answer_score(record: dict, metric: str) -> float | None:
+    """답변 평가 레코드의 scores[metric](bool은 1/0). scores가 없거나 값이 None이면 None."""
+    value = (record.get("scores") or {}).get(metric)
+    return None if value is None else float(value)
+
+
 def case_scores(records: list[dict], metric: str, k: int = 5, source: str = "retrieved") -> dict[str, float]:
     """케이스 id별 점수. 해당 지표로 채점할 수 없는(None) 레코드는 제외합니다.
 
     source가 reranked이고 레코드에 reranked 키가 없으면 retrieved로 대체합니다.
+    답변 지표(ANSWER_METRICS)는 레코드의 scores[metric]을 읽으며 source는 무시합니다.
     """
+    if metric in ANSWER_METRICS:
+        answer_scores = {}
+        for record in records:
+            value = _answer_score(record, metric)
+            if value is not None:
+                answer_scores[record["id"]] = value
+        return answer_scores
     if metric not in METRICS:
         raise ValueError(f"알 수 없는 지표: {metric}")
     scores = {}
@@ -286,7 +305,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--b-variant", choices=VARIANT_CHOICES, default=None)
     p.add_argument("--pool", type=int, default=15, help="vector/bm25/hybrid 재계산의 후보 풀 크기 (기본 15)")
     p.add_argument("--top-k", type=int, default=5, help="재계산 결과 수이자 recall@k의 k (기본 5)")
-    p.add_argument("--metrics", default="chunk_recall,chunk_hit1,chunk_mrr", help=f"쉼표 구분 목록. 선택: {','.join(METRICS)}")
+    p.add_argument(
+        "--metrics",
+        default="chunk_recall,chunk_hit1,chunk_mrr",
+        help=f"쉼표 구분 목록. 검색 지표: {','.join(METRICS)}. 답변 평가 파일은 {','.join(ANSWER_METRICS)}",
+    )
     p.add_argument("--by-category", action="store_true", help="전체 외에 카테고리별 행도 출력")
     p.add_argument("--include-holdout", action="store_true", help="holdout 포함 (기본은 tune 또는 split 없음만)")
     p.add_argument("--iters", type=int, default=10000)
@@ -297,9 +320,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run(args: argparse.Namespace) -> str:
     metrics = [x.strip() for x in args.metrics.split(",") if x.strip()]
-    bad = [x for x in metrics if x not in METRICS]
+    bad = [x for x in metrics if x not in METRICS and x not in ANSWER_METRICS]
     if bad or not metrics:
-        raise StatsError(f"알 수 없는 지표: {', '.join(bad) or '(비어 있음)'}. 선택: {', '.join(METRICS)}")
+        raise StatsError(
+            f"알 수 없는 지표: {', '.join(bad) or '(비어 있음)'}. 선택: {', '.join(METRICS)} / {', '.join(ANSWER_METRICS)}"
+        )
+    answer_requested = [x for x in metrics if x in ANSWER_METRICS]
+    if answer_requested:
+        if len(answer_requested) != len(metrics):
+            raise StatsError("답변 지표와 검색 지표는 한 번에 같이 지정할 수 없습니다.")
+        if args.a_variant != "recorded" or args.b_variant not in (None, "recorded"):
+            raise StatsError("답변 지표는 recorded 변형으로만 계산할 수 있습니다(--a-variant/--b-variant 제거).")
     if args.iters < 1:
         raise StatsError("--iters는 1 이상이어야 합니다.")
     labels = ("A", "B")

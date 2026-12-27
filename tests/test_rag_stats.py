@@ -224,3 +224,72 @@ def test_transformed_variant_errors_when_absent(tmp_path, capsys):
         st._resolve_variant([_rec("a", {1})], "transformed", 15, 5, path)
     assert st.main([str(path), "--a-variant", "transformed"]) == 1
     assert "transformed" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- 답변 평가 지표 (scores)
+
+
+def _arec(cid, scores, seed=None, split="tune", category="single_doc"):
+    rec = {"id": cid, "category": category, "split": split, "scores": scores}
+    if seed:
+        rec["seed_id"] = seed
+    return rec
+
+
+def test_case_scores_answer_metrics_bool_float_and_none():
+    records = [
+        _arec("a", {"all_facts": 1, "fact_recall": 0.5, "abstained": False, "has_unsupported_number": None}),
+        _arec("b", {"all_facts": 0, "fact_recall": 1.0, "abstained": True, "has_unsupported_number": True}),
+        {"id": "no-scores"},
+    ]
+    assert st.case_scores(records, "all_facts") == {"a": 1.0, "b": 0.0}
+    assert st.case_scores(records, "fact_recall") == {"a": 0.5, "b": 1.0}
+    assert st.case_scores(records, "abstained") == {"a": 0.0, "b": 1.0}
+    # None인 케이스는 그 지표에서 제외
+    assert st.case_scores(records, "has_unsupported_number") == {"b": 1.0}
+
+
+def test_cli_answer_metrics_paired_excludes_none_in_either_file(tmp_path, capsys):
+    a = [
+        _arec("c1", {"all_facts": 0, "has_unsupported_number": False}, seed="s1"),
+        _arec("c2", {"all_facts": 0, "has_unsupported_number": None}, seed="s2"),
+        _arec("c3", {"all_facts": 1, "has_unsupported_number": False}, seed="s3"),
+    ]
+    b = [
+        _arec("c1", {"all_facts": 1, "has_unsupported_number": False}, seed="s1"),
+        _arec("c2", {"all_facts": 1, "has_unsupported_number": True}, seed="s2"),
+        _arec("c3", {"all_facts": 1, "has_unsupported_number": False}, seed="s3"),
+        _arec("c4", {"all_facts": 1, "has_unsupported_number": False}, seed="s4"),
+    ]
+    pa, pb = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    _write(pa, a)
+    _write(pb, b)
+    assert st.main([str(pa), str(pb), "--metrics", "all_facts,has_unsupported_number", "--iters", "200"]) == 0
+    out = capsys.readouterr().out
+    assert "공통 케이스 3건" in out and "한쪽에만 있는 케이스 A 0건 / B 1건" in out
+    rows = {line.split("|")[2].strip(): line for line in out.splitlines() if line.startswith("| 전체")}
+    # all_facts: 3건 공통, 두 건 개선
+    assert "2/0/1" in rows["all_facts"]
+    # has_unsupported_number: c2는 A가 None이라 쌍에서 빠져 2건만 비교, 차이 없음
+    assert "0/0/2" in rows["has_unsupported_number"]
+
+
+def test_cli_answer_metrics_single_file(tmp_path, capsys):
+    path = tmp_path / "a.jsonl"
+    _write(path, [_arec("c1", {"all_facts": 1}, seed="s1"), _arec("c2", {"all_facts": 0}, seed="s2")])
+    assert st.main([str(path), "--metrics", "all_facts", "--iters", "100"]) == 0
+    out = capsys.readouterr().out
+    assert "all_facts" in out and "50.0%" in out
+
+
+def test_cli_answer_metrics_reject_non_recorded_variant_and_mixing(tmp_path, capsys):
+    path = tmp_path / "a.jsonl"
+    _write(path, [_arec("c1", {"all_facts": 1})])
+    assert st.main([str(path), "--metrics", "all_facts", "--a-variant", "reranked", "--b-variant", "recorded"]) == 1
+    assert "recorded" in capsys.readouterr().err
+    assert st.main([str(path), "--metrics", "all_facts", "--b-variant", "hybrid"]) == 1
+    assert "recorded" in capsys.readouterr().err
+    assert st.main([str(path), "--metrics", "all_facts,chunk_recall"]) == 1
+    assert "같이 지정할 수 없습니다" in capsys.readouterr().err
+    assert st.main([str(path), "--metrics", "bogus"]) == 1
+    assert "알 수 없는 지표" in capsys.readouterr().err
