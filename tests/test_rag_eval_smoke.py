@@ -916,3 +916,55 @@ def test_query_transform_with_rerank_reranks_transformed_candidates(monkeypatch)
         else:
             assert reranked == transformed[:_TOP_K]
     assert applied > 0
+
+
+# ---------------------------------------------------------------------------
+# --query-transform-file (모델 출력 파일로 질의 변환 재생)
+# ---------------------------------------------------------------------------
+
+
+def test_main_live_query_transform_file_replays_without_llm(monkeypatch, tmp_path, capsys):
+    from app.core.rag import query_transform
+
+    _patch_embed(monkeypatch, _fake_embed_texts)
+    monkeypatch.setenv("QUERY_TRANSFORM_MODE", "multi_query")
+    monkeypatch.setenv("QUERY_TRANSFORM_VARIANTS", "2")
+    get_settings.cache_clear()
+    monkeypatch.setattr(rag_eval, "_live_enabled", lambda: True)
+
+    async def exploding_llm(*args, **kwargs):  # 파일 재생이 이 함수를 대체해야 한다
+        raise AssertionError("질의 변환 파일을 쓰면 모델을 호출하면 안 됩니다.")
+
+    monkeypatch.setattr(query_transform, "call_with_model", exploding_llm)
+
+    cases = load_cases()[:3]
+    tf = tmp_path / "transform.jsonl"
+    # 세 번째 질문은 일부러 파일에 넣지 않아 fallback 경로도 확인한다.
+    rows = [
+        {"mode": "multi_query", "question": c.question, "raw": f"{c.question} 안내\n{c.question} 방법", "model": "offline-m"}
+        for c in cases[:2]
+    ]
+    tf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    out = tmp_path / "rag.jsonl"
+
+    assert rag_eval.main(
+        ["--live", "--limit", "3", "--query-transform", "--query-transform-file", str(tf), "--out", str(out)]
+    ) == 0
+    assert query_transform.call_with_model is exploding_llm
+    records = rag_eval.load_cache(out)
+    assert [r["query_transform_stage"] for r in records] == ["applied", "applied", "fallback:LookupError"]
+    assert all("transformed" in r for r in records)
+    assert len(records[0]["query_variants"]) == 2 and records[2]["query_variants"] == []
+
+    meta = json.loads(rag_eval._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["query_transform_source"] == "file"
+    assert meta["query_transform_file_sha256"] == hashlib.sha256(tf.read_bytes()).hexdigest()
+    assert meta["query_transform_file_models"] == ["offline-m"]
+    assert meta["query_transform_model"] == "offline-m"
+    assert "적중 2건, 없음 1건" in capsys.readouterr().err
+
+
+def test_query_transform_file_requires_query_transform(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        rag_eval.main(["--live", "--query-transform-file", str(tmp_path / "x.jsonl")])
+    assert "--query-transform" in capsys.readouterr().err

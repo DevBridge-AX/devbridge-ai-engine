@@ -322,3 +322,160 @@ def test_pipeline_error_is_recorded_not_fatal(monkeypatch, tmp_path):
         assert r["error"].startswith("RuntimeError") and tuple(r["scores"]) == ae.SCORE_KEYS
     meta = json.loads(ae._meta_path(out).read_text(encoding="utf-8"))
     assert meta["counts"]["errors"] == len(errors)
+
+
+# ---------------------------------------------------------------------------
+# 오프라인 생성: --export-prompts / --answers-file / --query-transform-file
+# ---------------------------------------------------------------------------
+
+
+def _export(tmp_path, name="prompts.jsonl", *extra):
+    path = tmp_path / name
+    out = tmp_path / f"{name}.out.jsonl"
+    code = ae.main(["--live", "--export-prompts", str(path), "--out", str(out), *extra])
+    return code, path, out
+
+
+_SEL = ("--origin", "all", "--categories", "single_doc,out_of_corpus", "--limit", "8")
+
+
+def test_export_prompts_writes_keyed_lines_and_is_deterministic(tmp_path, capsys):
+    from scripts.eval import rag_offline_llm as off
+
+    code, path, out = _export(tmp_path, "a.jsonl", *_SEL)
+    assert code == 0 and not out.exists()  # 자리표시 레코드는 저장하지 않는다
+    lines = _read(path)
+    assert lines
+    for line in lines:
+        assert set(line) == {"id", "key", "system_prompt", "messages", "max_tokens"}
+        assert line["key"] == off.prompt_key(line["system_prompt"], line["messages"])
+    assert len({line["key"] for line in lines}) == len({line["id"] for line in lines})
+    err = capsys.readouterr().err
+    assert f"프롬프트 내보내기: {len(lines)}건" in err
+
+    meta = json.loads(ae._meta_path(path).read_text(encoding="utf-8"))
+    assert meta["answer_source"] == "export" and meta["grounding_judge"] == "disabled(fail-open)"
+
+    # 같은 입력으로 다시 내보내면 키가 같다.
+    code, path2, _ = _export(tmp_path, "b.jsonl", *_SEL)
+    assert code == 0
+    assert [(r["id"], r["key"]) for r in _read(path2)] == [(r["id"], r["key"]) for r in lines]
+
+
+def test_replay_answers_scores_records_and_missing_key_is_error(tmp_path, capsys):
+    _, path, _ = _export(tmp_path, "p.jsonl", *_SEL)
+    lines = _read(path)
+    assert len(lines) >= 2
+    answers = tmp_path / "answers.jsonl"
+    given = lines[1:]  # 첫 줄의 답변은 일부러 뺀다
+    answers.write_text(
+        "\n".join(json.dumps({"key": r["key"], "answer": f"오프라인 답변 {r['id']}", "model": "offline-m"}) for r in given)
+        + "\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    out = tmp_path / "replay.jsonl"
+    code = ae.main(["--live", "--answers-file", str(answers), "--out", str(out), *_SEL])
+    assert code == 0
+    records = {r["id"]: r for r in _read(out)}
+    assert len(records) == 8
+    for r in records.values():
+        assert r["answer_source"] == "file"
+    ok = records[given[0]["id"]]
+    assert ok["answer"] == f"오프라인 답변 {given[0]['id']}" and ok["answer_model"] == "offline-m"
+    assert "error" not in ok and tuple(ok["scores"]) == ae.SCORE_KEYS
+    missing = records[lines[0]["id"]]
+    assert missing["error"].startswith("LookupError: no offline answer") and missing["answer_model"] is None
+    assert "키 없음 1건" in capsys.readouterr().err
+
+    meta = json.loads(ae._meta_path(out).read_text(encoding="utf-8"))
+    assert meta["answer_source"] == "file"
+    assert meta["answers_file_sha256"] == hashlib.sha256(answers.read_bytes()).hexdigest()
+    assert meta["answer_models"] == ["offline-m"]
+    assert meta["grounding_judge"] == "disabled(fail-open)"
+    assert meta["counts"]["errors"] == 1
+
+
+def test_offline_modes_never_call_llm(monkeypatch, tmp_path):
+    from app.core import chat_pipeline
+    from app.core.rag import grounding
+
+    async def exploding_stream(messages, system_prompt, max_tokens=4096):
+        raise AssertionError("메인 LLM을 호출하면 안 됩니다.")
+        yield  # pragma: no cover
+
+    async def exploding_judge(prompt, *, system_prompt=None):
+        raise AssertionError("그라운딩 판정 LLM을 호출하면 안 됩니다.")
+
+    monkeypatch.setattr(chat_pipeline.llm, "call_main_stream", exploding_stream)
+    monkeypatch.setattr(grounding.llm, "call_grounding", exploding_judge)
+    code, path, _ = _export(tmp_path, "p.jsonl", *_SEL)
+    assert code == 0 and _read(path)
+    # 종료 후 원래 속성으로 복원된다.
+    assert chat_pipeline.llm.call_main_stream is exploding_stream
+
+
+def test_offline_gate_without_key(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GMS_API_KEY", "")
+    get_settings.cache_clear()
+    # 일반 --live는 계속 키를 요구한다.
+    code, _ = _run_live(tmp_path)
+    assert code == 1 and "GMS_API_KEY" in capsys.readouterr().err
+    # 임베딩이 gemini면 오프라인 모드도 키가 필요하다.
+    code, path, _ = _export(tmp_path)
+    assert code == 1 and not path.exists()
+    # 임베딩이 local이면 키 없이 허용된다.
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    get_settings.cache_clear()
+    code, path, _ = _export(tmp_path, "ok.jsonl", *_SEL)
+    assert code == 0 and path.exists()
+
+
+def test_offline_refuses_api_calling_settings_without_key(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GMS_API_KEY", "")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("QUERY_TRANSFORM_MODE", "hyde")
+    get_settings.cache_clear()
+    code, path, _ = _export(tmp_path)
+    assert code == 1 and not path.exists()
+    assert "--query-transform-file" in capsys.readouterr().err
+
+    monkeypatch.setenv("QUERY_TRANSFORM_MODE", "off")
+    monkeypatch.setenv("RERANK_ENABLED", "true")
+    monkeypatch.setenv("RERANK_PROVIDER", "llm")
+    get_settings.cache_clear()
+    code, path, _ = _export(tmp_path)
+    assert code == 1 and "RERANK_PROVIDER" in capsys.readouterr().err
+
+
+def test_offline_flag_validation(tmp_path, capsys):
+    p = tmp_path / "x.jsonl"
+    with pytest.raises(SystemExit):
+        ae.main(["--live", "--export-prompts", str(p), "--answers-file", str(p)])
+    assert "동시에" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        ae.main(["--from-cache", str(p), "--answers-file", str(p)])
+    tf = tmp_path / "tf.jsonl"
+    tf.write_text("", encoding="utf-8")
+    # QUERY_TRANSFORM_MODE=off(기본 fixture)에서는 파일을 줘도 거부한다.
+    assert ae.main(["--live", "--query-transform-file", str(tf), "--limit", "1", "--out", str(tmp_path / "o.jsonl")]) == 1
+    assert "QUERY_TRANSFORM_MODE" in capsys.readouterr().err
+
+
+def test_query_transform_file_with_export(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("QUERY_TRANSFORM_MODE", "multi_query")
+    monkeypatch.setenv("QUERY_TRANSFORM_VARIANTS", "2")
+    get_settings.cache_clear()
+    case = ae.select_cases(load_cases(ae.ORG_CASES), limit=2)
+    tf = tmp_path / "tf.jsonl"
+    tf.write_text(
+        json.dumps({"mode": "multi_query", "question": case[0].question, "raw": "변형 가\n변형 나", "model": "offline-t"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    code, path, _ = _export(tmp_path, "p.jsonl", "--limit", "2", "--query-transform-file", str(tf))
+    assert code == 0
+    assert "적중 1건, 없음 1건" in capsys.readouterr().err
+    meta = json.loads(ae._meta_path(path).read_text(encoding="utf-8"))
+    assert meta["query_transform_source"] == "file" and meta["query_transform_model"] == "offline-t"
+    assert meta["query_transform_file_models"] == ["offline-t"]
