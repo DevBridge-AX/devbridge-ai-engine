@@ -162,3 +162,135 @@ class TestGrndingCompatibility:
         best_vector_score = max(r["vector_score"] for r in result)
         assert best_vector_score == 0.45
         assert best_vector_score >= 0.35
+
+
+class TestHybridOverfetchFactor:
+    """settings.hybrid_overfetch_factor가 하이브리드 경로의 풀 크기와 ACL 재조회 시작 배수를 정한다."""
+
+    def _setup(self, monkeypatch, n_chunks, vector_ids, bm25_ids, factor=None, restricted_ids=()):
+        from types import SimpleNamespace
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        from app.core.rag import retriever
+        from app.db.models import ChunkSourceType, DocumentChunk
+
+        engine = create_engine("sqlite://")
+        DocumentChunk.__table__.create(engine)
+        session = Session(engine)
+        for cid in range(1, n_chunks + 1):
+            session.add(
+                DocumentChunk(
+                    id=cid,
+                    workspace_id="ws",
+                    source_type=ChunkSourceType.DOCUMENT,
+                    source_id=f"doc-{cid}",
+                    content=f"content {cid}",
+                    embedding_model="fake",
+                    embedding_model_version="v0",
+                    vector_id=f"v{cid}",
+                    sensitivity_level="restricted" if cid in restricted_ids else "normal",
+                )
+            )
+        session.commit()
+
+        calls = {"vector": [], "bm25": []}
+
+        async def fake_embed(texts, **kwargs):
+            return SimpleNamespace(embeddings=[[0.0]])
+
+        def vec_search(emb, workspace_id, top_k):
+            calls["vector"].append(top_k)
+            return [{"chunk_id": cid, "score": 0.9 - i * 0.001} for i, cid in enumerate(vector_ids)][:top_k]
+
+        def bm25_search(q, ws, db, k):
+            calls["bm25"].append(k)
+            return [BM25SearchResult(chunk_id=cid, bm25_rank=i) for i, cid in enumerate(bm25_ids)][:k]
+
+        settings = SimpleNamespace(bm25_enabled=True)
+        if factor is not None:
+            settings.hybrid_overfetch_factor = factor
+        monkeypatch.setattr(retriever, "embed_texts", fake_embed)
+        monkeypatch.setattr(retriever, "get_settings", lambda: settings)
+        monkeypatch.setattr(retriever, "get_vector_store", lambda: SimpleNamespace(search=vec_search))
+        monkeypatch.setattr(retriever, "get_bm25_manager", lambda: SimpleNamespace(search=bm25_search))
+        monkeypatch.setattr(
+            retriever, "_resolve_title_and_author", lambda chunk, db: (f"t{chunk.id}", None)
+        )
+        return session, calls
+
+    def _run(self, db, top_k, **kwargs):
+        import asyncio
+
+        from app.core.rag import retriever
+
+        return asyncio.run(retriever.retrieve("q", "ws", db, top_k=top_k, **kwargs))
+
+    def test_default_pool_is_three_times_top_k(self, monkeypatch):
+        # 설정 객체에 필드가 없어도(스텁) 기존 배수 3을 쓴다
+        db, calls = self._setup(monkeypatch, 5, [1, 2, 3], [1, 2, 3])
+        self._run(db, 2)
+        assert calls["vector"] == [6]
+        assert calls["bm25"] == [6]
+
+    def test_explicit_default_factor_matches_stub(self, monkeypatch):
+        db, calls = self._setup(monkeypatch, 5, [1, 2, 3], [1, 2, 3], factor=3)
+        self._run(db, 2)
+        assert calls["vector"] == [6]
+        assert calls["bm25"] == [6]
+
+    def test_factor_one_pool_equals_top_k(self, monkeypatch):
+        db, calls = self._setup(monkeypatch, 5, [1, 2, 3], [1, 2, 3], factor=1)
+        self._run(db, 2)
+        assert calls["vector"] == [2]
+        assert calls["bm25"] == [2]
+
+    # 벡터 1위(chunk 1)는 BM25에 없다. 청크 2·3은 두 목록에 모두 있다.
+    # 풀 6: 청크 2 = 1/62 + 1/61, 청크 3 = 1/63 + 1/62가 청크 1의 1/61보다 커서 청크 1이 top 2에서 밀린다.
+    # 풀 2: 청크 3이 BM25 2위, 벡터 풀 밖이라 청크 1(1/61)이 청크 3(1/62)보다 앞선다.
+    _VECTOR = [1, 2, 3, 4, 5, 6]
+    _BM25 = [2, 3, 7, 8, 9, 10]
+
+    def test_vector_only_top_chunk_dropped_with_factor_three(self, monkeypatch):
+        db, _ = self._setup(monkeypatch, 10, self._VECTOR, self._BM25, factor=3)
+        ids = [c.chunk_id for c in self._run(db, 2)]
+        assert ids == [2, 3]
+
+    def test_vector_only_top_chunk_kept_with_factor_one(self, monkeypatch):
+        db, _ = self._setup(monkeypatch, 10, self._VECTOR, self._BM25, factor=1)
+        ids = [c.chunk_id for c in self._run(db, 2)]
+        assert ids == [2, 1]
+
+    def test_acl_refetch_with_factor_one_doubles_to_two(self, monkeypatch):
+        from app.core.rag.retriever import AccessFilter
+
+        ids = list(range(1, 31))
+        db, calls = self._setup(monkeypatch, 30, ids, ids, factor=1, restricted_ids=set(range(1, 6)))
+        result = self._run(db, 5, access=AccessFilter())
+        assert calls["vector"] == [5, 10]
+        assert calls["bm25"] == [5, 10]
+        assert [c.chunk_id for c in result] == [6, 7, 8, 9, 10]
+
+
+class TestHybridOverfetchFactorSetting:
+
+    def test_default_is_three(self):
+        from app.config import Settings
+
+        assert Settings(_env_file=None).hybrid_overfetch_factor == 3
+
+    @pytest.mark.parametrize("value", [0, 13])
+    def test_out_of_range_rejected(self, value):
+        from pydantic import ValidationError
+
+        from app.config import Settings
+
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, hybrid_overfetch_factor=value)
+
+    @pytest.mark.parametrize("value", [1, 12])
+    def test_bounds_accepted(self, value):
+        from app.config import Settings
+
+        assert Settings(_env_file=None, hybrid_overfetch_factor=value).hybrid_overfetch_factor == value

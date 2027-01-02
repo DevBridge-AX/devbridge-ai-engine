@@ -393,3 +393,57 @@ def test_render_mismatch_hides_holdout_ids_and_skips_deep_variants():
     skipped = next(line for line in out.splitlines() if line.startswith("건너뛴 변형:"))
     assert "pool45" in skipped and "pool60" in skipped and "cand10_current" in skipped
     assert "pool30" not in skipped
+
+
+# ---------------------------------------------------------------------------
+# hybrid_overfetch_factor 기록 (HYBRID_OVERFETCH_FACTOR)
+# ---------------------------------------------------------------------------
+
+
+def _factor_record(**extra):
+    # 벡터 1위(a,0)는 BM25에 없고 (a,1)·(a,2)는 양쪽에 있다. top_k=2.
+    # 풀 6이면 (a,1)·(a,2)가 앞서 (a,0)이 밀리고, 풀 2면 (a,0)이 두 번째로 남는다.
+    vector = [_v("a", n, score=1.0 - 0.01 * n) for n in range(6)]
+    bm25 = [_b("a", 1, 0), _b("a", 2, 1)] + [_b("b", n, n + 2) for n in range(4)]
+    return _record(vector, bm25, retrieve_k=2, **extra)
+
+
+def test_simulate_current_without_factor_field_is_unchanged():
+    rec = _factor_record()
+    assert _pairs(sim.simulate_current(rec, 2)) == [("a", 1), ("a", 2)]
+    assert sim.simulate_current(rec, 2) == sim.simulate_current(
+        _factor_record(hybrid_overfetch_factor=3), 2
+    )
+
+
+def test_simulate_current_honours_record_factor():
+    rec = _factor_record(hybrid_overfetch_factor=1)
+    assert _pairs(sim.simulate_current(rec, 2)) == [("a", 1), ("a", 0)]
+
+
+def test_simulate_current_factor_one_refetch_doubles_to_two():
+    # top_k=2, 배수 1: 첫 풀 2는 전부 불허라 비고, 재조회 풀 4에서 (a,2)·(a,3)이 채워진다
+    vector = [_v("a", n, score=1.0 - 0.01 * n, allowed=n >= 2) for n in range(4)]
+    rec = _record(vector, [], restricted=True, retrieve_k=2, hybrid_overfetch_factor=1)
+    assert _pairs(sim.simulate_current(rec, 2)) == [("a", 2), ("a", 3)]
+
+
+def test_consistency_reproduces_factor_one_record():
+    rec = _factor_record(hybrid_overfetch_factor=1)
+    rec["retrieved"] = sim.simulate_current(rec, 2)
+    assert sim.consistency([rec]) == []
+    # 배수 필드가 없으면 3으로 재현하므로 같은 기록과 어긋난다
+    del rec["hybrid_overfetch_factor"]
+    assert sim.consistency([rec]) == [rec["id"]]
+
+
+def test_applicable_and_label_follow_record_factor():
+    by = {v.name: v for v in sim.VARIANTS}
+    assert sim.applicable(by["current"], 10, factor=1)
+    assert not sim.applicable(by["current"], 9, factor=1)
+    assert sim.applicable(by["current"], 30) and not sim.applicable(by["current"], 29)
+    assert sim.record_factor([]) == 3
+    assert sim.record_factor([_factor_record(), _factor_record(hybrid_overfetch_factor=1)]) == 3
+    assert sim.record_factor([_factor_record(hybrid_overfetch_factor=1)]) == 1
+    assert sim._pool_label(by["current"], 1) == "5(재조회 10)"
+    assert sim._pool_label(by["current"]) == "15(재조회 30)"

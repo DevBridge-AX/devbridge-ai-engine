@@ -125,7 +125,7 @@ DATA_SOURCES
 ## 6. retriever 필터링 순서 (참고용)
 
 ```
-overfetch (vector + BM25, 현재 top_k * 3)
+overfetch (vector + BM25, 현재 top_k * HYBRID_OVERFETCH_FACTOR, 기본 3)
   → ACL 필터 (task_id/sensitivity_level 사후 필터링)
   → RRF 병합
   → top_k 반환
@@ -178,7 +178,7 @@ overfetch (vector + BM25, 현재 top_k * 3)
 | Q&A(owner-answer) 청크 | `task_id=NULL`, `normal` | 기본값 |
 | task 미지정 청크 | 워크스페이스 전원 조회 허용 | `retriever._allowed_chunk_ids` |
 | `ChatRequest` | `accessible_task_ids: list[str] \| None = None`, `can_view_restricted: bool = False` | `app/schemas/chat.py` |
-| 필터 위치 | overfetch(×3) 후보를 **RRF 병합 전** 1회 쿼리로 필터 → 병합 → top_k | `app/core/rag/retriever.py` |
+| 필터 위치 | overfetch(×HYBRID_OVERFETCH_FACTOR, 기본 3) 후보를 **RRF 병합 전** 1회 쿼리로 필터 → 병합 → top_k | `app/core/rag/retriever.py` |
 
 ### 민감도 전달 경로 (임시)
 
@@ -197,7 +197,7 @@ overfetch (vector + BM25, 현재 top_k * 3)
 ### 남은 과제
 
 - ACL 재조회(구현됨): 필터 후 결과가 top_k 미만이고 필터 전 후보 페이지가 가득 찼을 때
-  (vector 또는 BM25가 overfetch_k건 반환)만 overfetch 배수를 3 → 6으로 늘려 1회 재검색
+  (vector 또는 BM25가 overfetch_k건 반환)만 overfetch 배수를 2배(기본 3 → 6)로 늘려 1회 재검색
   (상한 12, 쿼리 임베딩 재사용). 후보가 덜 찼으면 워크스페이스 소진으로 보고 재조회하지 않음.
   `chat_metrics.acl_refetch_count`(0/1)로 발생 빈도를 관측합니다.
 - task 배정·민감도 변경은 재인덱싱 전까지 반영되지 않습니다(§3.3 트레이드오프).
